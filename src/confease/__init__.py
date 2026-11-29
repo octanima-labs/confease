@@ -7,6 +7,7 @@ from confease.model import (
     SYS,
     USR,
     Confease,
+    ConfeaseWarning,
     Confitem,
 )
 from confease.parsers import (
@@ -53,6 +54,7 @@ __all__ = [
     "YML",
     "Cfg",
     "Confease",
+    "ConfeaseWarning",
     "Confitem",
     "Csv",
     "Ini",

@@ -5,7 +5,7 @@ from argparse import Namespace
 import pytest
 import yaml
 
-from confease import CLI, DEF, ENV, USR, Confease, Confitem, Yaml
+from confease import CLI, DEF, ENV, SYS, USR, Confease, Confitem, Yaml
 
 
 def test_eager_default_and_deferred_binding(tmp_path):
@@ -139,7 +139,6 @@ def test_source_overlays_initialize_destination_and_respect_preference(tmp_path,
     source = tmp_path / "overlay.yaml"
     source.write_text("key: overlay\n")
     monkeypatch.setenv("key", "overlay")
-    monkeypatch.setattr("confease.model.Path.home", lambda: tmp_path)
     conf = Confease(path, autoload=False, items={"fallback": 1})
     if overlay == "cli":
         conf.reload_cli(Namespace(key="overlay"))
@@ -148,8 +147,9 @@ def test_source_overlays_initialize_destination_and_respect_preference(tmp_path,
         conf.reload_env()
         origin = ENV
     elif overlay == "files":
+        conf.preference = [SYS, USR, DEF]
         conf.reload_files(source)
-        origin = USR
+        origin = SYS
     else:
         conf.load_sources(Namespace(key="cli"), source, preference=[ENV, CLI, USR, DEF])
         origin = ENV

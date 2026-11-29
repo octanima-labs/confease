@@ -65,7 +65,22 @@ confease restore settings.yaml --from settings-20261007-143052.yaml.bkp
 
 # Back up the current version too, so another restore can undo this restore
 confease restore settings.yaml -b
+
+# Target an application's user configuration instead of a path
+confease init --app my-app -i debug=true      # ~/.config/my-app/config.yaml
+confease --app my-app -u retries=3
+confease edit --app my-app --file settings.toml
+
+# List the user, system, and recovery locations in precedence order
+confease paths --app my-app
 ```
+
+`--app APP [--file NAME]` replaces `PATH` in `init`, `edit`, `restore`, and the
+shorthand; supplying both, or `--file` without `--app`, is an argument error.
+`NAME` defaults to `config.yaml` and its suffix selects the format. Accepted
+`init` creates missing directories. System configuration files are never
+modified. `confease paths --app APP` prints tab-separated `role`, `exists` or
+`missing`, and absolute path lines without creating anything.
 
 `-i/--item`, `-u/--update`, and `-d/--delete` are repeatable. Updates add or replace
 values; the last assignment to the same leaf wins. A deletion names a leaf or an
@@ -91,7 +106,7 @@ confease edit settings -f toml -u debug=false
 
 Supported format names are `yaml`, `yml`, `json`, `toml`, `ini`, `cfg`, `conf`,
 `config`, `xml`, and `csv`. A format override keeps the path unchanged; INI-family
-suffixes use INI syntax. Use `./init`, `./edit`, or `./restore` to disambiguate files named after
+suffixes use INI syntax. Use `./init`, `./edit`, `./restore`, or `./paths` to disambiguate files named after
 commands, and `--` before paths starting with a dash.
 
 Values use YAML syntax regardless of the file format:
@@ -134,7 +149,10 @@ files can be opened for repair. Cancellation returns CLI status 130; other failu
 return nonzero. The original destination stays untouched until installation.
 
 If installation or backup fails after acceptance, the CLI reports a recovery file
-containing the accepted text. Interactive invocation with redirected input or
+containing the accepted text. When no draft can be written beside the destination,
+the text goes to Confease's private state directory, which survives reboots
+(`~/.local/state/confease/recovery` or `$XDG_STATE_HOME/confease/recovery` on Linux
+and macOS). Confease never deletes recovery files. Interactive invocation with redirected input or
 output reports a terminal error; use `--update`/`--delete` for scripted editing.
 
 Scripted edits require a valid source document and preserve comments through
@@ -158,8 +176,8 @@ parser.add_argument("--debug", dest="DEBUG", action="store_true")
 parser.add_argument("--database-host", dest="database", action="store_const", const={"host": "db.internal"})
 args = parser.parse_args()
 
-conf = Confease(
-    "~/.config/my-app/conf.yaml",
+conf = Confease.for_app(
+    "my-app",
     items={
         "APP_DIR": "~/Apps",
         "DEBUG": False,
@@ -167,8 +185,26 @@ conf = Confease(
     },
 )
 
-conf.load_sources(args, "/etc/my-app/conf.yaml")
+conf.load_sources(args)
 ```
+
+#### Application Locations
+
+`Confease.for_app(app, filename="config.yaml", **options)` accepts every constructor
+option except `path` and resolves conventional locations:
+
+| Platform | User file (editable destination, `USR`) | System files (read-only, `SYS`) |
+| --- | --- | --- |
+| Linux, macOS | `$XDG_CONFIG_HOME/<app>/<file>`, default `~/.config/<app>/<file>` | each `$XDG_CONFIG_DIRS` entry, default `/etc/xdg/<app>/<file>` |
+| Windows | `%LOCALAPPDATA%\<app>\<file>` | `%PROGRAMDATA%\<app>\<file>` |
+
+The filename suffix selects the parser unless `parser` is given. Names must be
+nonempty and free of path separators. Nothing is created until the destination is
+written. When several system directories define a key, the one listed first wins;
+the user file overrides them all. Malformed or unreadable system files are skipped
+with a `ConfeaseWarning`. System values persist across `load()` and automatic
+reloads and are never saved to the user file. `conf.app` returns the bound name,
+or `None` for configurations constructed from an explicit path.
 
 Pass in-code defaults through `items`, a dictionary supporting arbitrary-depth nested
 sections. Omitted `items`, `items=None`, and `items={}` provide no defaults;
@@ -294,7 +330,11 @@ conf["APP_DIR"] = "/srv/app"
 conf.save()
 ```
 
-By default, `save()` writes only user-origin values. Use `save(user_only=False)` when you want to persist the full effective configuration, including defaults and overrides.
+By default, `save()` writes the user layer: values loaded from the destination,
+plus `set()` assignments, minus deletions. Destination values that a CLI,
+environment, or system value overrides are kept with their comments, and values
+from extra files stay in their own files. Use `save(user_only=False)` when you want
+to persist the full effective configuration, including defaults and overrides.
 
 `save()` preserves comments in existing YAML, TOML, INI-family, and XML files. It
 reads the destination's latest document to retain externally edited comments,
@@ -431,24 +471,42 @@ conf.save()
 With `reload=True`, deletion reads the current file and saves immediately. A
 failed automatic save restores the entries before deletion. Deleting an
 effective default does not create a tombstone: a later `load()` or `reset()` can
-provide that default again. Origin-filtered values omitted by a user-only save
-follow the same comment-removal policy as deleted values.
+provide that default again.
 
 ## Source Precedence
 
 By default, sources are resolved in this order:
 
 ```text
-CLI > ENV > SYS > USR > DEF
+CLI > ENV > USR > SYS > DEF
 ```
 
 Origins mean:
 
 - `CLI`: values from an `argparse.Namespace` passed to `load_sources()` or `reload_cli()`.
 - `ENV`: known environment variables loaded by `reload_env()`.
-- `SYS`: config files outside the current user home directory.
-- `USR`: config files inside the current user home directory and values assigned with `set()`.
+- `USR`: the configured destination, extra files inside the bound application's
+  user configuration directory, and values assigned with `set()`.
+- `SYS`: system files of a bound application and every other extra file passed to
+  `reload_files()` or `load_sources()`, including all extra files when no
+  application is bound. Living under the home directory does not matter.
 - `DEF`: defaults supplied through `items` or values read from a configured template.
+
+Sources passed to `reload_files()`, `reload_env()`, `reload_cli()`, or
+`load_sources()` stay registered for the lifetime of the instance. They are
+reapplied whenever configuration is rebuilt: `load()`, automatic reload,
+`edit_file()`, `reset()`, and `restore()`. Registered files and the environment are
+read again on each rebuild; CLI namespaces accumulate, later values winning per
+key. Supplying a file again makes it the latest registration. A registered file
+that later disappears or becomes malformed is skipped with a `ConfeaseWarning`.
+Escalate these warnings when partial configuration is unacceptable:
+
+```python
+import warnings
+from confease import ConfeaseWarning
+
+warnings.simplefilter("error", ConfeaseWarning)
+```
 
 Customize precedence with `preference`:
 
@@ -609,7 +667,9 @@ F2 or F3 accepts validated text and installs it before updating live entries. Ct
 cancels, preserving the file and live entries, including unsaved in-memory values.
 A missing file stays absent on cancellation. Parent directories are created when
 needed for installation. Installation failure retains accepted text in a recovery
-file and adds its path to the exception notes.
+file and adds its path to the exception notes. Text that cannot be drafted beside
+the destination is retained in Confease's durable recovery directory; run
+`confease paths --app APP` to locate it.
 
 ### Preload a missing file
 

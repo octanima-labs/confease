@@ -20,6 +20,7 @@ from confease.editing import (
     text_validator,
     validate_text,
 )
+from confease.locations import DEFAULT_FILENAME, app_locations, recovery_dir
 from confease.mappings import normalize_flat, validate_merge
 from confease.model import Confease
 from confease.parsers import PARSER_CLASSES, Parser, Yaml
@@ -30,7 +31,10 @@ def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="confease",
         description="Create, edit, and restore configuration files while preserving comments.",
-        epilog="Shorthand: confease PATH [edit options]. Values use YAML syntax. "
+        epilog="Shorthand: confease PATH|--app APP [edit options]. Instead of PATH, --app APP "
+               "[--file NAME] targets the application's user configuration file "
+               f"(~/.config/APP/{DEFAULT_FILENAME} on Linux and macOS); "
+               "confease paths --app APP lists every location. Values use YAML syntax. "
                "Interactive editor: F2/F3 accepts and closes; Ctrl+Q cancels; Escape dismisses; "
                "F1 shows help; F4 finds; F5 replaces.",
     )
@@ -38,10 +42,16 @@ def argument_parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init", help="Create a new configuration in the embedded terminal editor.")
     edit = commands.add_parser("edit", help="Edit or repair an existing configuration.")
     restore = commands.add_parser("restore", help="Restore an explicit or latest configuration backup.")
+    paths = commands.add_parser("paths", help="List an application's configuration and recovery locations.")
     for command in (init, edit, restore):
-        command.add_argument("path", type=Path, help="Configuration file path.")
+        command.add_argument("path", type=Path, nargs="?", help="Configuration file path; omit when using --app.")
         command.add_argument("-f", "--format", metavar="FMT",
                              help="Override the format: yaml, yml, json, toml, ini, cfg, conf, config, xml, csv.")
+    for command in (init, edit, restore, paths):
+        command.add_argument("--app", required=command is paths, metavar="APP",
+                             help="Target the application's user configuration file instead of PATH.")
+        command.add_argument("--file", metavar="NAME",
+                             help=f"Configuration file name within the application directory (default: {DEFAULT_FILENAME}).")
     seed = init.add_mutually_exclusive_group()
     seed.add_argument("-i", "--item", action="append", default=[], metavar="KEY=VALUE",
                       help="Seed the editor draft with a typed value; repeat as needed.")
@@ -68,6 +78,34 @@ def resolve_format(path: Path, explicit: str | None, *, initializing: bool) -> t
     if parser is None:
         raise ValueError(f"Cannot determine a supported format for {path}; use --format FMT")
     return parser
+
+
+def resolve_target(options: argparse.Namespace) -> Path:
+    """Return the explicit path or the application's user configuration file.
+
+    Raises:
+        ValueError: If both or neither target forms are given, ``--file`` lacks
+            ``--app``, or a name is invalid.
+    """
+    if options.app is None:
+        if options.file is not None:
+            raise ValueError("--file requires --app")
+        if options.path is None:
+            raise ValueError("Provide a configuration PATH or --app APP")
+        return options.path.expanduser()
+    if options.path is not None:
+        raise ValueError("Use either PATH or --app, not both")
+    return app_locations(options.app, options.file or DEFAULT_FILENAME).user_config
+
+
+def list_paths(app: str, filename: str | None) -> None:
+    """Print user, system, and recovery locations in precedence order."""
+    locations = app_locations(app, filename or DEFAULT_FILENAME)
+    rows = [("user", locations.user_config), *(("system", path) for path in locations.site_configs),
+            ("recovery", recovery_dir())]
+    for role, path in rows:
+        path = path.absolute()
+        print(f"{role}\t{'exists' if path.exists() else 'missing'}\t{path}")
 
 
 def assignments(items: Sequence[str]) -> dict[str, Any]:
@@ -131,12 +169,19 @@ def interactive_edit(path: Path, parser: type[Parser], *, initializing: bool,
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI, returning zero on success and nonzero on failure."""
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] not in ("init", "edit", "restore", "-h", "--help"):
+    if args and args[0] not in ("init", "edit", "restore", "paths", "-h", "--help"):
         args.insert(0, "edit")
-    options = argument_parser().parse_args(args)
+    cli_parser = argument_parser()
+    options = cli_parser.parse_args(args)
     initializing = options.command == "init"
     try:
-        path = options.path.expanduser()
+        if options.command == "paths":
+            list_paths(options.app, options.file)
+            return 0
+        path = resolve_target(options)
+    except ValueError as error:
+        cli_parser.error(str(error))
+    try:
         if initializing and path.exists():
             raise FileExistsError(f"Configuration already exists: {path}")
         if options.command == "edit" and not path.exists():

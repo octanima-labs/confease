@@ -104,7 +104,6 @@ def test_cycles_rejected_but_shared_mapping_aliases_allowed():
 def test_deep_source_overlays_keep_sibling_origins(tmp_path, monkeypatch):
     path = tmp_path / "system.yaml"
     path.write_text("key:\n  subkey:\n    two: 2\n")
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("key.subkey.two", "3")
     conf = Confease(items={"key": {"subkey": {"two": 1, "sibling": 4}}})
     conf.reload_files(path)

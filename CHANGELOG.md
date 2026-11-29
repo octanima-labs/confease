@@ -7,6 +7,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- `Confease.for_app(app, filename="config.yaml", **options)` binds configuration to platform locations: the user file (`~/.config/<app>` or `$XDG_CONFIG_HOME` on Linux and macOS, platformdirs' native directory on Windows) is the editable destination, and the same file in every system directory (`$XDG_CONFIG_DIRS`, `/etc/xdg`) loads as read-only `SYS` values. `Confease.app` reports the bound name.
+- CLI `--app APP [--file NAME]` targets for `init`, `edit`, `restore`, and the edit shorthand, plus `confease paths --app APP` to list user, system, and recovery locations.
+- `ConfeaseWarning`, emitted when a malformed or unreadable system file, or a registered extra file that later became unusable, is skipped.
+- Runtime dependency on `platformdirs`.
+
+### Fixed
+
+- Sources registered through `reload_files()`, `reload_env()`, `reload_cli()`, or `load_sources()` persist across `load()`, automatic reload, editing, `reset()`, and `restore()` instead of vanishing on the next rebuild. Registered files and the environment are read again on each rebuild.
+- Accepted editor text that cannot be drafted beside its destination is retained in Confease's private state directory (`~/.local/state/confease/recovery` on Linux and macOS) instead of the system temporary directory, so it survives reboots.
+
+### Breaking Changes
+
+- Default precedence is now `CLI > ENV > USR > SYS > DEF`: user configuration overrides system configuration. Pass `preference=[CLI, ENV, SYS, USR, DEF]` to restore the former order.
+- Extra files are `USR` only inside the bound application's user configuration directory; every other file, and every file when no application is bound, is `SYS`. Location under the home directory no longer decides origin.
+- A user-only `save()` writes the user layer (destination values plus `set()` minus `delete()`). Destination values overridden by CLI, environment, or system values are kept with their comments instead of being removed, and values from `USR` extra files are no longer copied into the destination. Use `delete()` or `save(user_only=False)` for the former effects.
+- Registered sources no longer disappear on `load()`; construct a new instance to start without them.
+
 ## [6.0.1] - 2026-11-09
 
 ### Changed

@@ -29,6 +29,7 @@ dependencies = [
   "tomlkit>=0.15.1",
   "iniparse>=0.5",
   "edital>=0.3.0,<1.0",
+  "platformdirs>=4.0",
 ]
 
 [project.scripts]
