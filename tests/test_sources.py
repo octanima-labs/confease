@@ -5,15 +5,14 @@ import pytest
 from confease import CLI, DEF, ENV, SYS, USR, Confease, Confitem
 
 
-def test_reload_files_infers_parser_and_marks_origins(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    user_path = home / "conf.yaml"
-    system_path = tmp_path / "system.yaml"
-    user_path.write_text("USER_VALUE: user\n")
+def test_reload_files_infers_parser_and_marks_origins(tmp_path, isolated_xdg):
+    app_dir = isolated_xdg["XDG_CONFIG_HOME"].joinpath("myapp")
+    app_dir.mkdir(parents=True)
+    user_path = app_dir.joinpath("extra.json")
+    system_path = tmp_path.joinpath("system.yaml")
+    user_path.write_text('{"USER_VALUE": "user"}')
     system_path.write_text("SYSTEM_VALUE: system\n")
-    conf = Confease()
+    conf = Confease.for_app("myapp")
 
     conf.reload_files(user_path, system_path)
 
@@ -21,19 +20,18 @@ def test_reload_files_infers_parser_and_marks_origins(tmp_path, monkeypatch):
     assert conf.get_item("SYSTEM_VALUE") == Confitem("SYSTEM_VALUE", "system", SYS)
 
 
-def test_reload_files_respects_default_system_over_user_preference(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    system_path = tmp_path / "system.yaml"
-    user_path = home / "conf.yaml"
+def test_reload_files_respects_default_user_over_system_preference(tmp_path, isolated_xdg):
+    app_dir = isolated_xdg["XDG_CONFIG_HOME"].joinpath("myapp")
+    app_dir.mkdir(parents=True)
+    system_path = tmp_path.joinpath("system.yaml")
+    user_path = app_dir.joinpath("extra.yaml")
     system_path.write_text("KEY: system\n")
     user_path.write_text("KEY: user\n")
-    conf = Confease()
+    conf = Confease.for_app("myapp")
 
-    conf.reload_files(system_path, user_path)
+    conf.reload_files(user_path, system_path)
 
-    assert conf.get_item("KEY") == Confitem("KEY", "system", SYS)
+    assert conf.get_item("KEY") == Confitem("KEY", "user", USR)
 
 
 def test_reload_files_raises_for_missing_and_unsupported_files(tmp_path):
@@ -96,17 +94,14 @@ def test_load_sources_keeps_existing_preference_when_not_overridden(monkeypatch)
 
     conf.load_sources(Namespace(KEY="cli"))
 
-    assert conf.preference == [DEF, CLI, ENV, SYS, USR]
+    assert conf.preference == [DEF, CLI, ENV, USR, SYS]
     assert conf.get_item("KEY") == Confitem("KEY", "default", DEF)
 
 
 def test_load_sources_applies_default_precedence_across_all_origins(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("KEY", "env")
     system_path = tmp_path / "system.yaml"
-    user_path = home / "conf.yaml"
+    user_path = tmp_path / "conf.yaml"
     system_path.write_text("KEY: system\n")
     user_path.write_text("KEY: user\n")
     conf = Confease(items={"KEY": "default"})

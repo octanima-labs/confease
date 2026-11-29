@@ -192,17 +192,29 @@ def test_save_preserves_latest_comments_but_memory_values_are_authoritative(tmp_
     assert Yaml.load(path) == {"key": "memory"}
 
 
-def test_origin_filter_removes_attached_comments(tmp_path):
+def test_shadowed_user_value_keeps_comments(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_text("# header\nkeep: user\n# origin comment\noverride: file # inline\n# footer\n")
     conf = Confease(path)
     conf._set_item("override", "cli", CLI)
     conf.save()
+    assert "# origin comment\noverride: file # inline" in path.read_text()
+    assert Yaml.load(path) == {"keep": "user", "override": "file"}
+    conf.save(user_only=False)
+    assert Yaml.load(path) == {"keep": "user", "override": "cli"}
+
+
+def test_deleted_user_value_removes_attached_comments(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("# header\nkeep: user\n# origin comment\noverride: file # inline\n# footer\n")
+    conf = Confease(path)
+    conf._set_item("override", "cli", CLI)
+    conf.delete("override")
+    conf.save()
     assert "origin comment" not in path.read_text()
     assert "# inline" not in path.read_text()
     assert "# header" in path.read_text() and "# footer" in path.read_text()
-    conf.save(user_only=False)
-    assert Yaml.load(path) == {"keep": "user", "override": "cli"}
+    assert Yaml.load(path) == {"keep": "user"}
 
 
 def test_invalid_destination_and_serialization_failures_preserve_state(tmp_path):

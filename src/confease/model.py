@@ -3,22 +3,24 @@
 The module exposes :class:`Confease`, a small configuration container that
 combines in-code defaults, configuration files, environment variables, and
 ``argparse`` namespaces. Conflicts are resolved by origin precedence, which
-defaults to ``CLI > ENV > SYS > USR > DEF``.
+defaults to ``CLI > ENV > USR > SYS > DEF``.
 """
 import os
 import shutil
 import tempfile
+import warnings
 from argparse import Namespace
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 from edital import TuiEditor
 
 from confease.backups import create_backup, latest_backup
-from confease.documents import install_draft
-from confease.editing import install_text, read_text, text_validator
+from confease.documents import commented_defaults, install_draft
+from confease.editing import VALIDATION_ERRORS, install_text, read_text, text_validator
+from confease.locations import DEFAULT_FILENAME, AppLocations, app_locations
 from confease.mappings import (
     flatten,
     nest,
@@ -28,19 +30,36 @@ from confease.mappings import (
     validate_paths,
 )
 from confease.parsers import PARSER_CLASSES, PARSERS, Parser, Yaml
+from confease.pathvars import expand_path, path_text
 
 CLI = 'cli' # cli params
 ENV = 'env' # Environment variables
-SYS = 'system' # A file is SYS if it does not live in the home dir of the user
-USR = 'user' # A file is SYS if it does live in the home dir of the user
+SYS = 'system' # System files and supplied files outside the application's user config directory
+USR = 'user' # The destination, files inside the application's user config directory, and set() values
 DEF = 'default' # Bundled configuration
 ORIGINS = [
     CLI,
     ENV,
-    SYS,
     USR,
+    SYS,
     DEF
 ]
+
+class ConfeaseWarning(UserWarning):
+    """A configuration source was skipped while rebuilding configuration.
+
+    Emitted for malformed or unreadable system files and for registered extra
+    files that became missing, unreadable, or malformed after registration.
+    Escalate with ``warnings.simplefilter("error", ConfeaseWarning)``.
+    """
+
+
+class _Snapshot(NamedTuple):
+    """Staged effective entries with the user layer they were built from."""
+
+    entries: list['Confitem']
+    user: dict[str, Any]
+
 
 class Confitem:
     """Single flattened configuration value with its source origin.
@@ -126,11 +145,12 @@ class Confease:
         reload: bool = False,
         parser: type[Parser] | None = Yaml,
         template: str | Path | None = None,
-        preference = (CLI, ENV, SYS, USR, DEF),
+        preference = (CLI, ENV, USR, SYS, DEF),
         backup: bool = False,
         items: dict[str, Any] | None = None,
         *,
         autoload: bool = True,
+        _locations: AppLocations | None = None,
     ):
         """Initialize a configuration object.
 
@@ -159,6 +179,7 @@ class Confease:
                 save, or source overlay. Recovery through transactional editing,
                 reset, or restore bypasses this initial destination load. Parser,
                 defaults, preference, and template validation still occur.
+            _locations: Internal application binding set by :meth:`for_app`.
 
         Raises:
             AttributeError: If both ``template`` and nonempty ``items`` are given.
@@ -179,9 +200,14 @@ class Confease:
         self._backup = bool(backup)
         self._defaults: list[Confitem] = [Confitem(k, v, DEF) for k, v in self._flatten_mapping(items).items()]
         self._entries: list[Confitem] | None = None
+        self._user: dict[str, Any] | None = None
         self._preference: list[str] | None = None
         self._template: Path | None = None
         self._parser: type[Parser]
+        self._locations = _locations
+        self._overlay_files: list[tuple[Path, type[Parser], str]] = []
+        self._overlay_env = False
+        self._overlay_cli: dict[str, Any] = {}
         self.editor: Any = TuiEditor()
         self.preference = preference
 
@@ -206,8 +232,57 @@ class Confease:
             self._defaults = [Confitem(key, value, DEF) for key, value in
                               self._flatten_mapping(self._parser.load(self._template)).items()]
 
-        if autoload and self._path is not None and self._path.exists():
-            self.load()
+        if autoload and self._path is not None and (
+                self._path.exists() or any(path.exists() for path in self._site_configs())):
+            self._ensure_entries()
+
+    @classmethod
+    def for_app(cls, app: str, filename: str = DEFAULT_FILENAME, **options) -> "Confease":
+        """Bind configuration to an application's platform locations.
+
+        The destination is ``filename`` in the application's user configuration
+        directory (``$XDG_CONFIG_HOME/<app>`` or ``~/.config/<app>`` on Linux and
+        macOS; platformdirs' native per-user directory on Windows). The same file
+        in every system configuration directory (``$XDG_CONFIG_DIRS`` entries or
+        ``/etc/xdg`` on Linux and macOS) is loaded as read-only ``SYS`` values;
+        earlier directories win. Malformed or unreadable system files are skipped
+        with a :class:`ConfeaseWarning`. No directories or files are created until
+        the destination is written.
+
+        Args:
+            app: Application name; nonempty and without path separators.
+            filename: Bare configuration file name. Its suffix selects the parser
+                unless ``parser`` is supplied.
+            **options: Constructor keyword options other than ``path``.
+
+        Returns:
+            An application-bound ``Confease`` instance.
+
+        Raises:
+            ValueError: If a name is invalid or the suffix has no parser.
+            TypeError: If ``path`` is supplied.
+        """
+        if "path" in options:
+            raise TypeError("for_app() resolves the destination path; do not pass path")
+        locations = app_locations(app, filename)
+        options.setdefault("parser", None)
+        return cls(locations.user_config, _locations=locations, **options)
+
+    @property
+    def app(self) -> str | None:
+        """Return the bound application name, or ``None`` for explicit paths."""
+        return None if self._locations is None else self._locations.app
+
+    def _site_configs(self) -> tuple[Path, ...]:
+        """Return system configuration files, most important first."""
+        return () if self._locations is None else self._locations.site_configs
+
+    def _file_origin(self, path: Path) -> str:
+        """Classify a supplied file as USR only inside the application's user config directory."""
+        if self._locations is not None and path.resolve().is_relative_to(
+                self._locations.user_config.parent.resolve()):
+            return USR
+        return SYS
 
     @property
     def preference(self):
@@ -266,10 +341,26 @@ class Confease:
 
         self._entries = self._merge_entries(self._entries, {key: value}, origin, force=force)
 
+    def _path_defaults(self) -> dict[str, os.PathLike]:
+        """Return declared defaults whose overrides are expanded into paths."""
+        return {entry.key: entry.value for entry in self._defaults if isinstance(entry.value, os.PathLike)}
+
+    def _persistable(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace flat path values with text; path-typed keys use user-directory placeholders."""
+        paths = self._path_defaults()
+        return {key: path_text(value, contract=key in paths) for key, value in data.items()}
+
     def _merge_entries(self, entries: list[Confitem], data: Mapping[str, Any],
                        origin: str, *, force: bool = False) -> list[Confitem]:
-        """Stage a structurally compatible overlay before publishing any leaves."""
+        """Stage a structurally compatible overlay before publishing any leaves.
+
+        Overrides of path-typed defaults are expanded into the default's path type.
+        """
         incoming = self._flatten_mapping(data)
+        paths = self._path_defaults()
+        if paths:
+            incoming = {key: expand_path(paths[key], value) if key in paths else value
+                        for key, value in incoming.items()}
         current = {entry.key: entry for entry in entries}
         validate_merge({key: entry.value for key, entry in current.items()}, incoming)
         for key, value in incoming.items():
@@ -285,7 +376,10 @@ class Confease:
 
         Validate all content and keys before replacing in-memory entries.
         Failed loads preserve the previous entries; defaults supply keys not
-        defined by the file. Successful loading, including from an alternate
+        defined by the file. System files of a bound application and every
+        source registered through ``reload_files()``, ``reload_env()``,
+        ``reload_cli()``, or ``load_sources()`` are reapplied, so they persist
+        across loads. Successful loading, including from an alternate
         path, satisfies deferred initialization. With ``reload=False``, later
         ordinary access keeps those entries rather than loading the destination.
 
@@ -305,15 +399,54 @@ class Confease:
             raise FileNotFoundError(load_path)
         data = self._parser.load(load_path)
 
-        self._entries = self._entries_for_load(data)
+        self._publish(self._entries_for_load(data))
 
-    def _entries_for_load(self, data: Mapping[str, Any]) -> list[Confitem]:
-        """Build and validate loaded entries without changing live state."""
-        return self._merge_entries(self._defaults, data, USR, force=True)
+    def _entries_for_load(self, data: Mapping[str, Any] | None,
+                          defaults: list[Confitem] | None = None) -> _Snapshot:
+        """Rebuild authoritative entries and the user layer without changing live state.
+
+        Layers apply in order: defaults, system files (least important first),
+        destination data as ``USR``, registered files, the current environment,
+        and accumulated CLI values. Unusable system or registered files are
+        skipped with a :class:`ConfeaseWarning`; other errors propagate. The
+        user layer is the destination data alone, so shadowed values survive.
+        """
+        entries = list(self._defaults if defaults is None else defaults)
+        for path in reversed(self._site_configs()):
+            if path.exists():
+                entries = self._merge_file(entries, path, self._parser, SYS)
+        if data is not None:
+            entries = self._merge_entries(entries, data, USR, force=True)
+        for path, parser, origin in self._overlay_files:
+            entries = self._merge_file(entries, path, parser, origin)
+        if self._overlay_env:
+            entries = self._merge_entries(entries, self._env_data(entries), ENV)
+        if self._overlay_cli:
+            entries = self._merge_entries(entries, self._overlay_cli, CLI)
+        return _Snapshot(entries, {} if data is None else self._flatten_mapping(data))
+
+    def _publish(self, snapshot: _Snapshot):
+        """Replace live entries and the user layer together."""
+        self._entries, self._user = snapshot.entries, dict(snapshot.user)
+
+    def _merge_file(self, entries: list[Confitem], path: Path, parser: type[Parser],
+                    origin: str) -> list[Confitem]:
+        """Merge a layered file, or warn and keep ``entries`` when it is unusable."""
+        try:
+            return self._merge_entries(entries, parser.load(path), origin)
+        except (OSError, *VALIDATION_ERRORS) as error:
+            warnings.warn(f"Skipping configuration file {path}: {error}", ConfeaseWarning, stacklevel=2)
+            return entries
+
+    @staticmethod
+    def _env_data(entries: list[Confitem]) -> dict[str, Any]:
+        """Read environment variables named after known keys as YAML values."""
+        return {key: yaml.safe_load(os.environ[key])
+                for key in {entry.key for entry in entries} if key in os.environ}
 
     def _initialize_entries(self):
-        """Initialize defaults in memory without invoking persistent reset."""
-        self._entries = list(self._defaults)
+        """Initialize defaults, system files, and registered sources without persisting."""
+        self._publish(self._entries_for_load(None))
 
     def _ensure_entries(self):
         """Initialize ordinary use from the destination or memory-only defaults."""
@@ -324,11 +457,11 @@ class Confease:
                 self._initialize_entries()
     
     def _data_for_save(self, user_only: bool = True) -> dict[str, Any]:
-        """Return nested mapping data for persistence."""
+        """Return the nested user layer, or all effective entries, for persistence."""
+        if user_only:
+            return self._nest_mapping(self._user or {})
         entries = self._defaults if self._entries is None else self._entries
-        return self._nest_mapping(
-            {entry.key: entry.value for entry in entries if not user_only or entry.origin == USR}
-        )
+        return self._nest_mapping(self._persistable({entry.key: entry.value for entry in entries}))
 
     def _backup_enabled(self, backup: bool | None) -> bool:
         """Resolve a per-operation override without changing instance policy."""
@@ -338,9 +471,11 @@ class Confease:
         """Persist configuration to the instance path.
 
         Args:
-            user_only: When true, write only ``USR`` entries. When false, write
-                all effective entries, including defaults and overrides from
-                other origins.
+            user_only: When true, write the user layer: values loaded from the
+                destination plus ``set()`` assignments minus deletions, including
+                values shadowed by higher-precedence origins. Values from extra
+                files are never copied. When false, write all effective entries,
+                including defaults and overrides from other origins.
             backup: ``None`` inherits the instance policy; a boolean overrides
                 it for this save only. After candidate validation, snapshot the
                 previous bytes before replacement. Backup failure aborts saving.
@@ -369,7 +504,7 @@ class Confease:
                 self._parser.save(self._path, data)
         except Exception:
             if previous is None:
-                self._entries = previous
+                self._entries = self._user = None
             raise
 
     def reset(self, *, backup: bool | None = None):
@@ -380,6 +515,7 @@ class Confease:
         copy failures leave the previous file and in-memory entries unchanged.
         Without a template, reset only memory and do not write the file. Reset
         bypasses deferred destination loading, including for malformed files.
+        System files and registered sources are reapplied afterwards.
 
         Args:
             backup: Override the instance backup policy for template restoration.
@@ -411,13 +547,14 @@ class Confease:
             # Validate the exact copied document before installing it.
             values = self._flatten_mapping(self._parser.load(draft_path))
             defaults = [Confitem(key, value, DEF) for key, value in values.items()]
+            snapshot = self._entries_for_load(values, defaults)
             install_draft(draft_path, self._path, backup=self._backup_enabled(backup))
         finally:
             if draft_path is not None and draft_path.exists():
                 draft_path.unlink()
 
         self._defaults = defaults
-        self._entries = [Confitem(key, value, USR) for key, value in values.items()]
+        self._publish(snapshot)
 
     def restore(self, path: str | Path | None = None, *, backup: bool | None = None):
         """Restore exact backup bytes while retaining existing defaults.
@@ -440,6 +577,7 @@ class Confease:
             Validation uses the active parser. Malformed or missing destinations
             can be recovered; failures preserve the destination and live entries.
             Defaults, template, configured path, and instance policy are unchanged.
+            System files and registered sources are reapplied over the restored values.
             Construct with ``autoload=False`` to recover a malformed destination
             using a fresh instance without parsing it during construction.
         """
@@ -457,12 +595,12 @@ class Confease:
             ) as draft_file:
                 draft_path = Path(draft_file.name)
             shutil.copyfile(source, draft_path)
-            entries = self._entries_for_load(self._parser.load(draft_path))
+            snapshot = self._entries_for_load(self._parser.load(draft_path))
             install_draft(draft_path, self._path, backup=self._backup_enabled(backup))
         finally:
             if draft_path is not None:
                 draft_path.unlink(missing_ok=True)
-        self._entries = entries
+        self._publish(snapshot)
 
     def get(self, key: str, default = None, cast = None):
         """Return a value or recursive section snapshot by path.
@@ -539,7 +677,11 @@ class Confease:
                 assignments leave effective entries unchanged.
         """
         self._ensure_entries()
-        self._entries = self._merge_entries(self._entries or [], {key: value}, USR, force=True)
+        entries = self._merge_entries(self._entries or [], {key: value}, USR, force=True)
+        user = self._user or {}
+        incoming = self._persistable(self._flatten_mapping({key: value}))
+        validate_merge(user, incoming)
+        self._entries, self._user = entries, normalize_flat({**user, **incoming})
         if self._reload:
             self.save()
 
@@ -559,17 +701,19 @@ class Confease:
             self._ensure_entries()
         elif self._reload:
             self.load()
-        previous = self._entries or []
-        remaining = [entry for entry in previous
-                     if entry.key != key and not entry.key.startswith(f"{key}.")]
+        previous, previous_user = self._entries or [], self._user
+        def kept(name: str) -> bool:
+            return name != key and not name.startswith(f"{key}.")
+        remaining = [entry for entry in previous if kept(entry.key)]
         if len(remaining) == len(previous):
             return False
         self._entries = remaining
+        self._user = {name: value for name, value in (previous_user or {}).items() if kept(name)}
         try:
             if self._reload:
                 self.save()
         except Exception:
-            self._entries = previous
+            self._entries, self._user = previous, previous_user
             raise
         return True
 
@@ -598,9 +742,20 @@ class Confease:
         accepted valid text is installed, without reserialization. Cancellation
         preserves destination content and live entries, including unsaved values.
 
+        A missing YAML target without ``template`` opens with the declared
+        ``items`` defaults as commented examples, not the effective
+        configuration. Accepting them unchanged creates a file with no user
+        values; uncommented settings, with their parent sections, become user
+        overrides. Path defaults show user-directory placeholders such as
+        ``$HOME``. Defaults are displayed verbatim, so keep secrets out of
+        ``items``. Constructor templates, other formats, and defaults YAML
+        cannot represent keep an empty buffer. Existing files, including empty
+        ones, always open with their exact contents.
+
         Args:
             template: Seed a missing target with this file's exact content.
-                This edit-only template does not change configured defaults.
+                This edit-only template does not change configured defaults
+                and takes precedence over generated default examples.
                 Explicit acceptance creates the target even if text is unchanged.
                 Existing targets ignore this argument.
             backup: ``None`` inherits the instance policy. When enabled, copy
@@ -620,7 +775,8 @@ class Confease:
         Notes:
             With ``autoload=False``, a fresh instance can repair malformed text
             without ordinary destination loading. Cancellation preserves deferred
-            state; successful installation satisfies initialization.
+            state; successful installation satisfies initialization. System files
+            and registered sources are reapplied over accepted values.
             Accepted candidates are retained with a recovery path in exception
             notes on installation failure. Missing-target installation refuses
             to overwrite a target created during editing. An explicitly assigned
@@ -638,19 +794,27 @@ class Confease:
                 source = Path(template).expanduser()
                 self._entries_for_load(self._parser.load(source))
                 initial = read_text(source)
+            elif missing:
+                initial = self._commented_defaults() or ""
             else:
-                initial = "" if missing else read_text(edit_path)
+                initial = read_text(edit_path)
             result = self.editor.edit(initial, title=str(edit_path),
                                       validator=text_validator(self._parser, self._entries_for_load))
             if result.outcome == "accepted":
                 if result.text is None:
                     raise ValueError("Accepted editor result has no text")
-                entries = install_text(result.text, edit_path, self._parser, self._entries_for_load,
-                                       create_only=missing, backup=self._backup_enabled(backup))
-                self._entries = entries
+                snapshot = install_text(result.text, edit_path, self._parser, self._entries_for_load,
+                                        create_only=missing, backup=self._backup_enabled(backup))
+                self._publish(snapshot)
             return self
         if template is not None and not edit_path.exists():
             return self._edit_missing_from_template(edit_path, Path(template).expanduser())
+        if not edit_path.exists() and (generated := self._commented_defaults()) is not None:
+            with tempfile.TemporaryDirectory(prefix="confease-defaults-") as directory:
+                source = Path(directory, "defaults" + (self._parser.extensions[0] if self._parser.extensions
+                                                       else edit_path.suffix))
+                source.write_bytes(generated.encode("utf-8"))
+                return self._edit_missing_from_template(edit_path, source)
         edit_path.parent.mkdir(parents=True, exist_ok=True)
         if self._backup_enabled(backup):
             create_backup(edit_path)
@@ -660,6 +824,12 @@ class Confease:
         else:
             self._initialize_entries()
         return self
+
+    def _commented_defaults(self) -> str | None:
+        """Return declared ``items`` defaults as commented YAML, if applicable."""
+        if self._template is not None or not issubclass(self._parser, Yaml):
+            return None
+        return commented_defaults({entry.key: entry.value for entry in self._defaults})
 
     def _edit_missing_from_template(self, target: Path, template: Path):
         """Preload a missing file, retaining saved fallback drafts on failure."""
@@ -687,10 +857,10 @@ class Confease:
                 retain = draft.exists() and self._draft_signature(draft) != initial
             if not retain:
                 return self
-            entries = self._entries_for_load(self._parser.load(draft))
+            snapshot = self._entries_for_load(self._parser.load(draft))
             install_draft(draft, target, create_only=True)
             retain = False
-            self._entries = entries
+            self._publish(snapshot)
         except BaseException as error:
             if retain:
                 error.add_note(f"Saved editor draft retained at: {draft}")
@@ -709,17 +879,20 @@ class Confease:
 
     
     def load_sources(self, cli: Namespace | None = None, *files, preference: list[str] | None = None):
-        """Reload file, environment, and CLI sources.
+        """Register and apply file, environment, and CLI sources.
 
         Sources are loaded in file, environment, then CLI order. When the same
         key appears more than once, the configured origin preference determines
-        the effective value.
+        the effective value. Registered sources persist for the lifetime of the
+        instance and are reapplied whenever configuration is rebuilt by
+        ``load()``, automatic reload, editing, ``reset()``, or ``restore()``.
 
         Args:
             cli: Optional ``argparse.Namespace`` whose non-``None`` values are
                 loaded with ``CLI`` origin.
-            *files: Additional config files. Files under the current user's home
-                directory are ``USR`` origin; all others are ``SYS`` origin.
+            *files: Additional config files. Files inside the bound application's
+                user configuration directory are ``USR`` origin; all others, and
+                all files of instances without an application, are ``SYS``.
             preference: Optional source precedence override.
 
         Raises:
@@ -734,8 +907,16 @@ class Confease:
         if cli:
             self.reload_cli(cli)
 
-    def reload_files(self, *paths):
-        """Load additional config files as system or user origins.
+    def reload_files(self, *paths: str | Path) -> None:
+        """Register additional config files as system or user origins.
+
+        Files inside the bound application's user configuration directory are
+        ``USR`` origin; every other file, and every file of an instance without
+        an application, is ``SYS``. All files are validated before any is
+        registered or applied. Registered files are read again on every rebuild;
+        one that later becomes missing, unreadable, or malformed is skipped with
+        a :class:`ConfeaseWarning`. Supplying a registered file again makes it
+        the latest registration.
 
         Args:
             *paths: Config file paths. Parser selection is inferred from each
@@ -746,8 +927,10 @@ class Confease:
             ValueError: If a suffix is unsupported or loaded keys collide.
         """
         self._ensure_entries()
+        staged = self._entries or []
+        registrations: list[tuple[Path, type[Parser], str]] = []
         for path in paths:
-            load_path = Path(path).expanduser()
+            load_path = Path(path).expanduser().absolute()
             if not load_path.exists():
                 raise FileNotFoundError(load_path)
 
@@ -755,30 +938,41 @@ class Confease:
             if parser is None:
                 raise ValueError(f"Unknown parser for '{load_path}'. Allowed: {PARSERS}")
 
-            origin = USR if load_path.resolve().is_relative_to(Path.home().resolve()) else SYS
-            self._entries = self._merge_entries(self._entries or [], parser.load(load_path), origin)
-    
+            origin = self._file_origin(load_path)
+            staged = self._merge_entries(staged, parser.load(load_path), origin)
+            registrations.append((load_path, parser, origin))
+        for registration in registrations:
+            target = registration[0].resolve()
+            self._overlay_files = [item for item in self._overlay_files
+                                   if item[0].resolve() != target] + [registration]
+        self._entries = staged
+
     def reload_cli(self, namespace: Namespace):
-        """Load non-``None`` argparse namespace values as CLI-origin entries.
+        """Register non-``None`` argparse namespace values as CLI-origin entries.
+
+        Values accumulate across calls, later values winning per key, and are
+        reapplied on every rebuild.
 
         Args:
             namespace: Parsed command-line namespace. Attribute names become
                 config paths, and nested dictionaries are flattened recursively.
         """
         self._ensure_entries()
-        data = {key: value for key, value in vars(namespace).items() if value is not None}
-        self._entries = self._merge_entries(self._entries or [], data, CLI)
+        data = self._flatten_mapping(
+            {key: value for key, value in vars(namespace).items() if value is not None})
+        staged = self._merge_entries(self._entries or [], data, CLI)
+        self._overlay_cli = normalize_flat({**self._overlay_cli, **data})
+        self._entries = staged
 
     def reload_env(self):
-        """Load known environment variables as ENV-origin entries.
+        """Register environment variables as an ENV-origin source.
 
         Only keys already present in defaults or loaded entries are considered.
         Values are parsed with ``yaml.safe_load`` so common scalar text such as
         ``true``, ``5432``, ``null``, or ``[1, 2]`` becomes the corresponding
-        Python value.
+        Python value. The environment is read again on every rebuild.
         """
         self._ensure_entries()
         entries = self._entries or []
-        data = {key: yaml.safe_load(os.environ[key])
-                for key in {entry.key for entry in entries} if key in os.environ}
-        self._entries = self._merge_entries(entries, data, ENV)
+        self._entries = self._merge_entries(entries, self._env_data(entries), ENV)
+        self._overlay_env = True

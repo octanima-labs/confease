@@ -73,7 +73,6 @@ def test_leaf_type_changes_and_explicit_structural_redefinition():
 
 @pytest.mark.parametrize("source", ["load", "file", "cli", "env"])
 def test_source_population_and_conflict_atomicity(tmp_path, monkeypatch, source):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     conf = Confease(items={"a.inner": {}, "z": 1}, preference=[DEF])
     path = tmp_path / "source.yaml"
 
