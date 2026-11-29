@@ -77,6 +77,29 @@ For the constructor migration, replace `Confease(DEBUG=False)` with
 `Confease(items={"DEBUG": False})`, and replace `__backup__=True` with `backup=True`.
 The old constructor keywords raise `TypeError`; there is no legacy alias.
 
+### Path Defaults
+
+A default that is an `os.PathLike` value, such as `pathlib.Path`, makes its key
+path-typed. Text overrides from files, the environment, CLI namespaces, or `set()`
+are expanded with `os.path.expandvars` and then `os.path.expanduser`, and returned
+as the default's path type:
+
+```python
+from pathlib import Path
+
+conf = Confease("settings.yaml", items={"data_dir": Path.home() / "Data"})
+# settings.yaml: data_dir: $HOME/Projects/data
+conf["data_dir"]  # PosixPath('/home/me/Projects/data')
+```
+
+Unset variables stay literal, and `null`, empty strings, and non-text values are
+not converted. Files keep the text as written. When Confease writes a path value
+(`set()` with a path, or `save(user_only=False)`), the longest user-specific prefix
+becomes a variable that is set on the current machine: `$XDG_CONFIG_HOME`,
+`$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, or `$HOME` on Linux and
+macOS, and `%APPDATA%`, `%LOCALAPPDATA%`, or `%USERPROFILE%` on Windows. Path values
+for keys without a path default are written as plain text.
+
 ### Templates And Explicit Reset
 
 Alternatively, provide an existing template file instead of `items` defaults:
@@ -275,6 +298,38 @@ Missing targets stay absent on cancellation. No external editor executable is ne
 for a missing target. Accepting unchanged text still creates the target; an existing
 target ignores the template. This does not change configured defaults. Create-only
 installation refuses a target created during editing.
+
+### Commented Defaults On First Edit
+
+Without an edit template, a missing YAML target opens with the declared `items`
+defaults as commented examples:
+
+```python
+conf = Confease("settings.yaml", autoload=False,
+                items={"APP_DIR": "~/Apps", "github": {"token": None}})
+conf.edit_file()
+```
+
+```yaml
+# Built-in defaults. Uncomment settings to override them.
+# APP_DIR: ~/Apps
+# github:
+#   token: null
+```
+
+The examples show declared defaults only, never environment, CLI, file, or runtime
+values. Uncommented settings become ordinary user overrides. Uncomment the parent
+section together with any nested setting. Accepting the buffer unchanged creates a
+file with no user values, so the defaults stay in effect. Path defaults use the
+placeholders described in [Path Defaults](#path-defaults).
+
+Opening the editor creates nothing, and cancellation leaves the target and its
+parent directories absent. Existing files, including empty ones, always open with
+their exact contents. The examples are written once, so they can become outdated if
+the defaults change later. The scope is YAML only: other formats, constructor
+templates, and defaults that YAML cannot represent open an empty buffer.
+
+Defaults are displayed verbatim. Keep secrets out of `items`.
 
 Enabled backups are taken after acceptance and validation, immediately before
 installation; cancellation creates none. If backup or installation fails, previous

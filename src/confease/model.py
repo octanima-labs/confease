@@ -18,7 +18,7 @@ import yaml
 from edital import TuiEditor
 
 from confease.backups import create_backup, latest_backup
-from confease.documents import install_draft
+from confease.documents import commented_defaults, install_draft
 from confease.editing import VALIDATION_ERRORS, install_text, read_text, text_validator
 from confease.locations import DEFAULT_FILENAME, AppLocations, app_locations
 from confease.mappings import (
@@ -30,6 +30,7 @@ from confease.mappings import (
     validate_paths,
 )
 from confease.parsers import PARSER_CLASSES, PARSERS, Parser, Yaml
+from confease.pathvars import expand_path, path_text
 
 CLI = 'cli' # cli params
 ENV = 'env' # Environment variables
@@ -340,10 +341,26 @@ class Confease:
 
         self._entries = self._merge_entries(self._entries, {key: value}, origin, force=force)
 
+    def _path_defaults(self) -> dict[str, os.PathLike]:
+        """Return declared defaults whose overrides are expanded into paths."""
+        return {entry.key: entry.value for entry in self._defaults if isinstance(entry.value, os.PathLike)}
+
+    def _persistable(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace flat path values with text; path-typed keys use user-directory placeholders."""
+        paths = self._path_defaults()
+        return {key: path_text(value, contract=key in paths) for key, value in data.items()}
+
     def _merge_entries(self, entries: list[Confitem], data: Mapping[str, Any],
                        origin: str, *, force: bool = False) -> list[Confitem]:
-        """Stage a structurally compatible overlay before publishing any leaves."""
+        """Stage a structurally compatible overlay before publishing any leaves.
+
+        Overrides of path-typed defaults are expanded into the default's path type.
+        """
         incoming = self._flatten_mapping(data)
+        paths = self._path_defaults()
+        if paths:
+            incoming = {key: expand_path(paths[key], value) if key in paths else value
+                        for key, value in incoming.items()}
         current = {entry.key: entry for entry in entries}
         validate_merge({key: entry.value for key, entry in current.items()}, incoming)
         for key, value in incoming.items():
@@ -444,7 +461,7 @@ class Confease:
         if user_only:
             return self._nest_mapping(self._user or {})
         entries = self._defaults if self._entries is None else self._entries
-        return self._nest_mapping({entry.key: entry.value for entry in entries})
+        return self._nest_mapping(self._persistable({entry.key: entry.value for entry in entries}))
 
     def _backup_enabled(self, backup: bool | None) -> bool:
         """Resolve a per-operation override without changing instance policy."""
@@ -662,7 +679,7 @@ class Confease:
         self._ensure_entries()
         entries = self._merge_entries(self._entries or [], {key: value}, USR, force=True)
         user = self._user or {}
-        incoming = self._flatten_mapping({key: value})
+        incoming = self._persistable(self._flatten_mapping({key: value}))
         validate_merge(user, incoming)
         self._entries, self._user = entries, normalize_flat({**user, **incoming})
         if self._reload:
@@ -725,9 +742,20 @@ class Confease:
         accepted valid text is installed, without reserialization. Cancellation
         preserves destination content and live entries, including unsaved values.
 
+        A missing YAML target without ``template`` opens with the declared
+        ``items`` defaults as commented examples, not the effective
+        configuration. Accepting them unchanged creates a file with no user
+        values; uncommented settings, with their parent sections, become user
+        overrides. Path defaults show user-directory placeholders such as
+        ``$HOME``. Defaults are displayed verbatim, so keep secrets out of
+        ``items``. Constructor templates, other formats, and defaults YAML
+        cannot represent keep an empty buffer. Existing files, including empty
+        ones, always open with their exact contents.
+
         Args:
             template: Seed a missing target with this file's exact content.
-                This edit-only template does not change configured defaults.
+                This edit-only template does not change configured defaults
+                and takes precedence over generated default examples.
                 Explicit acceptance creates the target even if text is unchanged.
                 Existing targets ignore this argument.
             backup: ``None`` inherits the instance policy. When enabled, copy
@@ -766,8 +794,10 @@ class Confease:
                 source = Path(template).expanduser()
                 self._entries_for_load(self._parser.load(source))
                 initial = read_text(source)
+            elif missing:
+                initial = self._commented_defaults() or ""
             else:
-                initial = "" if missing else read_text(edit_path)
+                initial = read_text(edit_path)
             result = self.editor.edit(initial, title=str(edit_path),
                                       validator=text_validator(self._parser, self._entries_for_load))
             if result.outcome == "accepted":
@@ -779,6 +809,12 @@ class Confease:
             return self
         if template is not None and not edit_path.exists():
             return self._edit_missing_from_template(edit_path, Path(template).expanduser())
+        if not edit_path.exists() and (generated := self._commented_defaults()) is not None:
+            with tempfile.TemporaryDirectory(prefix="confease-defaults-") as directory:
+                source = Path(directory, "defaults" + (self._parser.extensions[0] if self._parser.extensions
+                                                       else edit_path.suffix))
+                source.write_bytes(generated.encode("utf-8"))
+                return self._edit_missing_from_template(edit_path, source)
         edit_path.parent.mkdir(parents=True, exist_ok=True)
         if self._backup_enabled(backup):
             create_backup(edit_path)
@@ -788,6 +824,12 @@ class Confease:
         else:
             self._initialize_entries()
         return self
+
+    def _commented_defaults(self) -> str | None:
+        """Return declared ``items`` defaults as commented YAML, if applicable."""
+        if self._template is not None or not issubclass(self._parser, Yaml):
+            return None
+        return commented_defaults({entry.key: entry.value for entry in self._defaults})
 
     def _edit_missing_from_template(self, target: Path, template: Path):
         """Preload a missing file, retaining saved fallback drafts on failure."""

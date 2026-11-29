@@ -31,7 +31,8 @@ def test_cancel_keeps_destination_and_unsaved_memory(tmp_path, monkeypatch, exis
     assert isinstance(conf.editor, TuiEditor)
 
     def edit(text, *, title, validator):
-        assert text == ("key: old\r\n" if existing else "")
+        assert text == ("key: old\r\n" if existing
+                        else "# Built-in defaults. Uncomment settings to override them.\n# fallback: 1\n")
         assert title == str(path)
         assert validator("key: [\n") is not None
         assert conf._entries is previous

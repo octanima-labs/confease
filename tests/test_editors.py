@@ -72,7 +72,7 @@ def test_edit_file_persists_valid_user_config_edits(tmp_path):
 def test_edit_file_missing_target_requires_manual_save(tmp_path, save):
     path = tmp_path / "nested" / "conf.yaml"
     editor = WritingEditor("KEY: edited\n" if save else None)
-    conf = Confease(path, items={"KEY": "default"})
+    conf = Confease(path)
     conf.editor = editor
 
     assert conf.edit_file() is conf
@@ -80,7 +80,7 @@ def test_edit_file_missing_target_requires_manual_save(tmp_path, save):
     assert editor.initial_content is None
     assert editor.path == path
     assert path.exists() is save
-    assert conf.get("KEY") == ("edited" if save else "default")
+    assert conf.get("KEY") == ("edited" if save else None)
 
 
 def test_edit_file_opens_exact_commented_target_without_rewriting(tmp_path):

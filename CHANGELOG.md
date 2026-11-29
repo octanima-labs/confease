@@ -13,10 +13,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - CLI `--app APP [--file NAME]` targets for `init`, `edit`, `restore`, and the edit shorthand, plus `confease paths --app APP` to list user, system, and recovery locations.
 - `ConfeaseWarning`, emitted when a malformed or unreadable system file, or a registered extra file that later became unusable, is skipped.
 - Runtime dependency on `platformdirs`.
+- `Confease.edit_file()` opens a missing YAML destination with the declared `items` defaults as commented examples instead of an empty buffer. Uncommented settings become user overrides; accepting the buffer unchanged creates a file with no user values. Explicit edit templates take precedence; constructor templates, other formats, and defaults that YAML cannot represent keep the empty buffer. Applies to embedded and external editors.
+- Path defaults: overrides of `os.PathLike` defaults are expanded with `expandvars` and `expanduser` into the default's path type. Path values written by Confease use placeholders for user-specific prefixes (`$XDG_*_HOME` and `$HOME`; `%APPDATA%`, `%LOCALAPPDATA%`, and `%USERPROFILE%` on Windows).
 
 ### Fixed
 
 - Sources registered through `reload_files()`, `reload_env()`, `reload_cli()`, or `load_sources()` persist across `load()`, automatic reload, editing, `reset()`, and `restore()` instead of vanishing on the next rebuild. Registered files and the environment are read again on each rebuild.
+- `set()` with a path value followed by `save()`, and `save(user_only=False)` with path defaults, no longer fail with `RepresenterError`; path values are written as text.
+- YAML saves write `None` as explicit `null` instead of an empty value.
 - Accepted editor text that cannot be drafted beside its destination is retained in Confease's private state directory (`~/.local/state/confease/recovery` on Linux and macOS) instead of the system temporary directory, so it survives reboots.
 
 ### Breaking Changes
@@ -25,6 +29,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Extra files are `USR` only inside the bound application's user configuration directory; every other file, and every file when no application is bound, is `SYS`. Location under the home directory no longer decides origin.
 - A user-only `save()` writes the user layer (destination values plus `set()` minus `delete()`). Destination values overridden by CLI, environment, or system values are kept with their comments instead of being removed, and values from `USR` extra files are no longer copied into the destination. Use `delete()` or `save(user_only=False)` for the former effects.
 - Registered sources no longer disappear on `load()`; construct a new instance to start without them.
+- Overrides of `os.PathLike` defaults now return paths with variables and `~` expanded, instead of the raw `str`. Consumers applying string operations to them must convert with `str()`.
+- YAML saves normalize `None` values to `null`, including existing empty or `~` values. Earlier versions normalized them to an empty value.
 
 ## [6.0.1] - 2026-11-09
 

@@ -23,13 +23,25 @@ from iniparse import INIConfig
 from iniparse.ini import CommentLine, EmptyLine, LineContainer, OptionLine, SectionLine
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
-from ruamel.yaml.error import CommentMark
+from ruamel.yaml.error import CommentMark, YAMLError
+from ruamel.yaml.representer import RoundTripRepresenter
 from ruamel.yaml.resolver import VersionedResolver
 from ruamel.yaml.tokens import CommentToken
 from tomlkit.items import Array, Comment, Table, Whitespace
 
-from confease.mappings import flatten, normalized
-from confease.parsers import Csv, Ini, Json, Parser, Toml, Xml, Yaml, _dump_value
+from confease.mappings import flatten, nest, normalized
+from confease.parsers import (
+    Csv,
+    Ini,
+    Json,
+    Parser,
+    Toml,
+    Xml,
+    Yaml,
+    _dump_value,
+    _load_value,
+)
+from confease.pathvars import path_text
 
 
 def equivalent(left: Any, right: Any) -> bool:
@@ -105,6 +117,16 @@ class LegacyYamlResolver(VersionedResolver):
         return yaml.SafeLoader.yaml_implicit_resolvers
 
 
+class NullRepresenter(RoundTripRepresenter):
+    """Write ``None`` as an explicit ``null`` instead of an empty scalar."""
+
+    def represent_none(self, data: Any) -> Any:
+        return self.represent_scalar("tag:yaml.org,2002:null", "null")
+
+
+NullRepresenter.add_representer(type(None), NullRepresenter.represent_none)
+
+
 class YamlDocument(Document):
     """Keep native YAML nodes and move native comment tokens to their owners."""
 
@@ -113,6 +135,7 @@ class YamlDocument(Document):
         self.yaml = YAML(typ="rt")
         self.yaml.version = (1, 1)
         self.yaml.Resolver = LegacyYamlResolver
+        self.yaml.Representer = NullRepresenter
         self.yaml.preserve_quotes = True
         self.tree: Any = self.yaml.load(source) if source.strip() else None
         self.header = ""
@@ -654,6 +677,43 @@ def render_document(parser: type[Parser], source: str, values: Mapping[str, Any]
     if adapter is None:
         raise ValueError(f"No document adapter for {parser.__name__}")
     return adapter(source, values).render(desired)
+
+
+DEFAULTS_HEADER = "# Built-in defaults. Uncomment settings to override them.\n"
+
+
+def _uncomment(text: str) -> str:
+    """Reverse :func:`commented_defaults` line commenting."""
+    return "".join(line[2:] if line.startswith("# ") else line.removeprefix("#")
+                   for line in text.splitlines(keepends=True))
+
+
+def commented_defaults(defaults: Mapping[str, Any]) -> str | None:
+    """Render flat declared defaults as commented YAML examples.
+
+    Every configuration line is commented. Path-like values use user-directory
+    placeholders. Returns ``None`` when there is nothing to show, a value cannot
+    be represented, or uncommenting would not reproduce the rendered values.
+    """
+    if not defaults:
+        return None
+    try:
+        desired = nest({key: path_text(value, contract=True) for key, value in defaults.items()})
+        rendered = render_document(Yaml, "", {}, desired)
+    except (yaml.YAMLError, YAMLError, TypeError, ValueError):
+        return None
+    _, separator, body = rendered.partition("---\n")
+    body = body if separator else rendered
+    commented = "".join(f"# {line}" if line.strip() else "#\n"
+                        for line in body.splitlines(keepends=True))
+    try:
+        examples = _load_value(_uncomment(commented))
+        empty = _load_value(DEFAULTS_HEADER + commented)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(examples, Mapping) or not equivalent(normalized(examples), desired) or empty is not None:
+        return None
+    return DEFAULTS_HEADER + commented
 
 
 def install_draft(draft: Path, target: Path, *, create_only: bool = False, backup: bool = False):

@@ -688,6 +688,33 @@ both, pass it explicitly to both the constructor and `edit_file()`. F2 or F3 cre
 target even if the preloaded text is unchanged. Installation refuses to overwrite
 a target created during editing. First creation has no previous file to back up.
 
+### Commented defaults on first edit
+
+Without an edit template, a missing YAML file opens with the declared `items`
+defaults as commented examples, never effective environment, CLI, or runtime values:
+
+```python
+conf = Confease("settings.yaml", items={"APP_DIR": "~/Apps", "github": {"token": None}})
+conf.edit_file()
+```
+
+```yaml
+# Built-in defaults. Uncomment settings to override them.
+# APP_DIR: ~/Apps
+# github:
+#   token: null
+```
+
+Uncommented settings, together with their parent sections, become user overrides.
+Accepting the buffer unchanged creates a file with no user values. Existing files,
+including empty ones, open unchanged. Other formats and constructor templates keep
+an empty buffer. Defaults are displayed verbatim, so keep secrets out of `items`.
+
+Path defaults (`os.PathLike` values) are shown with user-directory placeholders
+such as `$HOME/Documents` or `%USERPROFILE%\Documents`. Text overrides of a path
+default are expanded with `expandvars` and `expanduser` and returned as paths. See
+[path defaults](docs/configuration.md#path-defaults).
+
 ### Edital integration
 
 The reusable editor now lives in the independent `edital` package. Import
