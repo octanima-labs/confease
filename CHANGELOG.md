@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [7.0.0] - 2026-11-29
+
 ### Added
 
 - `Confease.for_app(app, filename="config.yaml", **options)` binds configuration to platform locations: the user file (`~/.config/<app>` or `$XDG_CONFIG_HOME` on Linux and macOS, platformdirs' native directory on Windows) is the editable destination, and the same file in every system directory (`$XDG_CONFIG_DIRS`, `/etc/xdg`) loads as read-only `SYS` values. `Confease.app` reports the bound name.
