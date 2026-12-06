@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [7.1.0] - 2026-12-06
+
 ### Added
 
 - Keyword-only `validator` option for `Confease(...)` and `Confease.for_app()`. The callable receives a nested copy of the effective configuration (defaults, system files, candidate user values, registered files, environment, and CLI) and rejects by raising `ValueError` or `TypeError`. It runs before `save()`, `restore()`, template `reset()`, automatic saves, and `edit_file()` installation; the embedded editor shows rejections in the same session. Loading and source registration are not validated.
