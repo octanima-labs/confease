@@ -1,3 +1,4 @@
+from confease.editing import ConfigRejected
 from confease.editors import TextEditor
 from confease.model import (
     CLI,
@@ -55,6 +56,7 @@ __all__ = [
     "Cfg",
     "Confease",
     "ConfeaseWarning",
+    "ConfigRejected",
     "Confitem",
     "Csv",
     "Ini",

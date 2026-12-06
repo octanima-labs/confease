@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Keyword-only `validator` option for `Confease(...)` and `Confease.for_app()`. The callable receives a nested copy of the effective configuration (defaults, system files, candidate user values, registered files, environment, and CLI) and rejects by raising `ValueError` or `TypeError`. It runs before `save()`, `restore()`, template `reset()`, automatic saves, and `edit_file()` installation; the embedded editor shows rejections in the same session. Loading and source registration are not validated.
+- `ConfigRejected`, a `ValueError` subclass raised for validator rejections, with the original exception as its cause.
+
+### Fixed
+
+- `set()` with `reload=True` restores the previous entries when its automatic save fails, matching `delete()`.
+
 ## [7.0.0] - 2026-11-29
 
 ### Added
