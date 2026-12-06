@@ -5,12 +5,13 @@ combines in-code defaults, configuration files, environment variables, and
 ``argparse`` namespaces. Conflicts are resolved by origin precedence, which
 defaults to ``CLI > ENV > USR > SYS > DEF``.
 """
+import copy
 import os
 import shutil
 import tempfile
 import warnings
 from argparse import Namespace
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -19,7 +20,13 @@ from edital import TuiEditor
 
 from confease.backups import create_backup, latest_backup
 from confease.documents import commented_defaults, install_draft
-from confease.editing import VALIDATION_ERRORS, install_text, read_text, text_validator
+from confease.editing import (
+    VALIDATION_ERRORS,
+    ConfigRejected,
+    install_text,
+    read_text,
+    text_validator,
+)
 from confease.locations import DEFAULT_FILENAME, AppLocations, app_locations
 from confease.mappings import (
     flatten,
@@ -150,6 +157,7 @@ class Confease:
         items: dict[str, Any] | None = None,
         *,
         autoload: bool = True,
+        validator: Callable[[dict[str, Any]], object] | None = None,
         _locations: AppLocations | None = None,
     ):
         """Initialize a configuration object.
@@ -179,17 +187,35 @@ class Confease:
                 save, or source overlay. Recovery through transactional editing,
                 reset, or restore bypasses this initial destination load. Parser,
                 defaults, preference, and template validation still occur.
+            validator: Optional application check of the effective configuration,
+                run before ``save()``, ``restore()``, template ``reset()``,
+                automatic saves, and installing ``edit_file()`` text. It receives a
+                plain nested dict copy of every layer (defaults, system files, the
+                candidate user values, registered files, environment, and CLI)
+                merged with the active precedence; path-typed keys arrive as paths.
+                It rejects by raising ``ValueError`` or ``TypeError``, reported as
+                :class:`ConfigRejected`; other exceptions propagate unchanged. It
+                may run several times per operation and must be side-effect free.
+                Loading, construction, and source registration are never
+                validated, so ``autoload=False`` with ``edit_file()`` can repair a
+                rejected destination. Because the whole effective configuration is
+                judged, an invalid system file, environment variable, or CLI value
+                can make every candidate fail. ``None`` disables validation.
             _locations: Internal application binding set by :meth:`for_app`.
 
         Raises:
             AttributeError: If both ``template`` and nonempty ``items`` are given.
-            TypeError: If ``items`` is neither a dictionary nor ``None``, or a
+            TypeError: If ``items`` is neither a dictionary nor ``None``, if
+                ``validator`` is neither callable nor ``None``, or a
                 legacy/unknown constructor keyword is supplied.
             FileNotFoundError: If the configured template is missing.
             ValueError: If the parser or source preference is invalid.
         """
         if items is not None and not isinstance(items, dict):
             raise TypeError("items must be a dictionary or None")
+        if validator is not None and not callable(validator):
+            raise TypeError("validator must be callable or None")
+        self._validator = validator
         items = {} if items is None else items
         if path is None:
             self._path: Path | None = None
@@ -253,7 +279,8 @@ class Confease:
             app: Application name; nonempty and without path separators.
             filename: Bare configuration file name. Its suffix selects the parser
                 unless ``parser`` is supplied.
-            **options: Constructor keyword options other than ``path``.
+            **options: Constructor keyword options other than ``path``, such
+                as ``items``, ``autoload``, or ``validator``.
 
         Returns:
             An application-bound ``Confease`` instance.
@@ -429,6 +456,32 @@ class Confease:
         """Replace live entries and the user layer together."""
         self._entries, self._user = snapshot.entries, dict(snapshot.user)
 
+    def _check(self, entries: list[Confitem]):
+        """Run the application validator on a nested copy of ``entries``.
+
+        ``ValueError`` and ``TypeError`` become :class:`ConfigRejected`; other
+        exceptions propagate unchanged.
+        """
+        if self._validator is None:
+            return
+        snapshot = copy.deepcopy(self._nest_mapping({entry.key: entry.value for entry in entries}))
+        try:
+            self._validator(snapshot)
+        except ConfigRejected:
+            raise
+        except (ValueError, TypeError) as error:
+            raise ConfigRejected(str(error)) from error
+
+    def _validated(self, snapshot: _Snapshot) -> _Snapshot:
+        """Return ``snapshot`` once the application validator accepts its entries."""
+        self._check(snapshot.entries)
+        return snapshot
+
+    def _staged(self, data: Mapping[str, Any] | None,
+                defaults: list[Confitem] | None = None) -> _Snapshot:
+        """Rebuild entries like ``_entries_for_load`` and apply the application validator."""
+        return self._validated(self._entries_for_load(data, defaults))
+
     def _merge_file(self, entries: list[Confitem], path: Path, parser: type[Parser],
                     origin: str) -> list[Confitem]:
         """Merge a layered file, or warn and keep ``entries`` when it is unusable."""
@@ -490,12 +543,19 @@ class Confease:
             values are authoritative; external values are not merged. Invalid
             destinations or unrepresentable values raise without replacing the
             file. Complete candidates are validated before replacement.
+            A configured ``validator`` judges the entries the instance currently
+            exposes, for both ``user_only`` values, before any backup or write.
+
+        Raises:
+            ConfigRejected: If the application validator rejects the entries.
+                The file, backups, and in-memory entries are unchanged.
         """
         previous = self._entries
         try:
             self._ensure_entries()
             if self._path is None:
                 return
+            self._check(self._entries or [])
             self._path.parent.mkdir(parents=True, exist_ok=True)
             data = self._data_for_save(user_only)
             if self._backup_enabled(backup):
@@ -525,6 +585,9 @@ class Confease:
             FileNotFoundError: If template restoration lacks a target path or
                 the template is missing.
             ValueError: If the template has invalid shape or keys.
+            ConfigRejected: If the application validator rejects the effective
+                configuration rebuilt from the template. Memory-only reset is
+                never validated.
             OSError: If copying or replacing the target fails.
         """
         print("Setting default configuration...")
@@ -547,7 +610,7 @@ class Confease:
             # Validate the exact copied document before installing it.
             values = self._flatten_mapping(self._parser.load(draft_path))
             defaults = [Confitem(key, value, DEF) for key, value in values.items()]
-            snapshot = self._entries_for_load(values, defaults)
+            snapshot = self._staged(values, defaults)
             install_draft(draft_path, self._path, backup=self._backup_enabled(backup))
         finally:
             if draft_path is not None and draft_path.exists():
@@ -571,6 +634,9 @@ class Confease:
         Raises:
             FileNotFoundError: If no destination, source, or matching backup exists.
             ValueError: If source structure or keys conflict with retained defaults.
+            ConfigRejected: If the application validator rejects the effective
+                configuration rebuilt from the source; nothing is backed up or
+                replaced.
             OSError: If copying, backing up, or replacing the destination fails.
 
         Notes:
@@ -595,7 +661,7 @@ class Confease:
             ) as draft_file:
                 draft_path = Path(draft_file.name)
             shutil.copyfile(source, draft_path)
-            snapshot = self._entries_for_load(self._parser.load(draft_path))
+            snapshot = self._staged(self._parser.load(draft_path))
             install_draft(draft_path, self._path, backup=self._backup_enabled(backup))
         finally:
             if draft_path is not None:
@@ -671,19 +737,29 @@ class Confease:
                 between mapping and non-mapping structure. Other leaf type changes
                 remain allowed.
 
+        With ``reload=True``, the assignment is saved immediately; a failed
+        automatic save, including an application validator rejection, restores
+        the previous entries. Memory-only assignments are not validated.
+
         Raises:
             ValueError: If paths contain empty segments, duplicate logical keys,
                 or mapping/non-mapping conflicts at any depth. Rejected mapping
                 assignments leave effective entries unchanged.
+            ConfigRejected: If an automatic save is rejected by the validator.
         """
         self._ensure_entries()
         entries = self._merge_entries(self._entries or [], {key: value}, USR, force=True)
         user = self._user or {}
         incoming = self._persistable(self._flatten_mapping({key: value}))
         validate_merge(user, incoming)
+        previous, previous_user = self._entries, self._user
         self._entries, self._user = entries, normalize_flat({**user, **incoming})
         if self._reload:
-            self.save()
+            try:
+                self.save()
+            except Exception:
+                self._entries, self._user = previous, previous_user
+                raise
 
     def delete(self, key: str) -> bool:
         """Remove an effective terminal or every descendant of a section.
@@ -691,7 +767,8 @@ class Confease:
         Returns true when at least one entry was removed, including null-valued
         entries, and false for a missing key. With ``reload=True``, read the
         current file first and persist through comment-preserving ``save()``.
-        A failed automatic save restores the entries before deletion.
+        A failed automatic save, including an application validator rejection
+        (:class:`ConfigRejected`), restores the entries before deletion.
 
         Deletion does not create a defaults tombstone: a later load or reset
         can supply a deleted default again. Invalid key shapes raise ValueError.
@@ -769,10 +846,20 @@ class Confease:
             FileNotFoundError: If the instance has no configured path or a
                 template needed for a missing target does not exist.
             ValueError: If a needed template is invalid or line endings are mixed.
+            ConfigRejected: If the application validator rejects text after an
+                external editor exits, or at installation time.
             RuntimeError: If no interactive terminal is available.
             Exception: If the editor or installation fails.
 
         Notes:
+            A configured ``validator`` runs after syntax and structure checks.
+            In the embedded editor its rejection is shown in the same session as
+            ``Configuration rejected: <message>`` and nothing is installed. An
+            external editor that edits the destination in place has already
+            written it, so a rejection keeps the previous live entries but
+            leaves the rejected text on disk; drafts seeded from a template or
+            generated defaults are not installed and their location is reported.
+
             With ``autoload=False``, a fresh instance can repair malformed text
             without ordinary destination loading. Cancellation preserves deferred
             state; successful installation satisfies initialization. System files
@@ -799,11 +886,11 @@ class Confease:
             else:
                 initial = read_text(edit_path)
             result = self.editor.edit(initial, title=str(edit_path),
-                                      validator=text_validator(self._parser, self._entries_for_load))
+                                      validator=text_validator(self._parser, self._staged))
             if result.outcome == "accepted":
                 if result.text is None:
                     raise ValueError("Accepted editor result has no text")
-                snapshot = install_text(result.text, edit_path, self._parser, self._entries_for_load,
+                snapshot = install_text(result.text, edit_path, self._parser, self._staged,
                                         create_only=missing, backup=self._backup_enabled(backup))
                 self._publish(snapshot)
             return self
@@ -820,7 +907,7 @@ class Confease:
             create_backup(edit_path)
         self.editor.open(edit_path)
         if edit_path.exists():
-            self.load()
+            self._publish(self._staged(self._parser.load(edit_path)))
         else:
             self._initialize_entries()
         return self
@@ -839,7 +926,7 @@ class Confease:
         preload = getattr(self.editor, "_open_preloaded", None)
         if preload is not None and preload(target, template):
             if target.exists():
-                self.load()
+                self._publish(self._staged(self._parser.load(target)))
             return self
 
         draft: Path | None = None
@@ -857,7 +944,7 @@ class Confease:
                 retain = draft.exists() and self._draft_signature(draft) != initial
             if not retain:
                 return self
-            snapshot = self._entries_for_load(self._parser.load(draft))
+            snapshot = self._staged(self._parser.load(draft))
             install_draft(draft, target, create_only=True)
             retain = False
             self._publish(snapshot)

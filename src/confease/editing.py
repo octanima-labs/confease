@@ -20,6 +20,14 @@ T = TypeVar("T")
 VALIDATION_ERRORS = (ValueError, yaml.YAMLError, configparser.Error, ET.ParseError, tomllib.TOMLDecodeError)
 
 
+class ConfigRejected(ValueError):
+    """The application validator rejected a configuration candidate.
+
+    The message is the validator's exception text; the original ``ValueError``
+    or ``TypeError`` is available as ``__cause__``.
+    """
+
+
 class EditCancelled(Exception):
     """An interactive CLI session was explicitly cancelled."""
 
@@ -39,10 +47,12 @@ def validate_text(text: str, parser: type[Parser],
 
 
 def text_validator(parser: type[Parser], validate: Callable[[Mapping[str, Any]], T]) -> Validator:
-    """Translate expected syntax/structure errors into in-session diagnostics."""
+    """Translate expected syntax, structure, and application rejections into in-session diagnostics."""
     def check(text: str) -> str | None:
         try:
             validate_text(text, parser, validate)
+        except ConfigRejected as error:
+            return f"Configuration rejected: {error}"
         except VALIDATION_ERRORS as error:
             return str(error)
         return None

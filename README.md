@@ -256,6 +256,57 @@ Arbitrary configuration keywords and the legacy `__backup__` option are no longe
 accepted; they raise `TypeError`. The existing positional option order is retained,
 with `backup` in the former `__backup__` slot and `items` appended after it.
 
+#### Application Validator
+
+Pass the keyword-only `validator` option (also accepted by `for_app()`) to reject
+configuration your application cannot use before it is written:
+
+```python
+from confease import ConfigRejected, Confease
+
+KNOWN = {"apt", "pip"}
+
+def validate(effective):
+    unknown = set(effective.get("PREFERENCE", [])) - KNOWN
+    if unknown:
+        raise ValueError(f"Invalid PREFERENCE entries: {', '.join(sorted(unknown))}")
+
+conf = Confease.for_app("aplet", items={"PREFERENCE": ["apt"]},
+                        autoload=False, validator=validate)
+conf.edit_file()
+```
+
+The callable receives a plain nested `dict` copy of the effective configuration
+the instance would expose after the change: defaults, system files, the candidate
+user values, and every registered file, environment, and CLI source, merged with
+the active precedence. Path-typed keys arrive as paths, as `conf[key]` returns them.
+It rejects by raising `ValueError` or `TypeError`; Confease raises
+`ConfigRejected` (a `ValueError` subclass) with the same message and the original
+exception as `__cause__`. Other exceptions propagate unchanged, so application bugs
+are not reported as rejections. The return value is ignored. The validator runs
+only after syntax and structure checks pass, may run several times per operation,
+and must be side-effect free.
+
+| Operation | On rejection |
+| --- | --- |
+| `edit_file()`, embedded editor | Message shown in the same session; nothing installed |
+| `edit_file()`, external `TextEditor` | `ConfigRejected` after exit; live entries kept |
+| `save()` | `ConfigRejected`; file, backups, and entries unchanged |
+| `restore()`, `reset()` with a template | `ConfigRejected`; file and entries unchanged |
+| `set()`/`delete()` with `reload=True` | `ConfigRejected`; previous entries restored |
+
+Construction, `load()`, automatic reads, `reload_files()`, `reload_env()`,
+`reload_cli()`, `load_sources()`, memory-only `set()`/`delete()`, and `reset()`
+without a template are not validated, so `autoload=False` with `edit_file()`
+always opens a destination the validator would reject. `save()` judges the
+entries currently in memory. The `confease` CLI never runs application validators.
+
+Because the whole effective configuration is judged, a bad system file,
+environment variable, or CLI value can make every candidate fail, and a user file
+cannot override environment or CLI values. Validate your own command-line
+arguments before registering them. A key named `validator` in `items` remains an
+ordinary configuration key.
+
 #### Deferred Loading And Recovery
 
 By default, construction immediately loads an existing destination and reports
@@ -715,6 +766,14 @@ such as `$HOME/Documents` or `%USERPROFILE%\Documents`. Text overrides of a path
 default are expanded with `expandvars` and `expanduser` and returned as paths. See
 [path defaults](docs/configuration.md#path-defaults).
 
+### Application rules while editing
+
+With a constructor `validator` (see [Application Validator](#application-validator)),
+F2 or F3 also runs your application's check after syntax and structure
+validation. A rejection appears in the same session as
+`Configuration rejected: <message>`, keeping text, cursor, and undo history;
+nothing is installed and no backup is taken until a corrected candidate passes.
+
 ### Edital integration
 
 The reusable editor now lives in the independent `edital` package. Import
@@ -736,7 +795,8 @@ conf.edit_file()
 ```
 
 This explicitly selected path edits the real file and validates after editor exit.
-Invalid saves remain on disk while previous live entries are retained; enabled
+Invalid saves, including those an application validator rejects, remain on disk
+while previous live entries are retained; enabled
 backups happen before launch. External command discovery uses `EDITOR`, then
 `VISUAL`, then available fallbacks, adding wait flags for known graphical editors.
 It does not configure the default TUI or the CLI.
