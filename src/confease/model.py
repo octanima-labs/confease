@@ -163,8 +163,9 @@ class Confease:
         """Initialize a configuration object.
 
         Args:
-            path: Configuration file path. When omitted, the instance is
-                runtime-only and ``save()`` does not persist anything.
+            path: Configuration file path, readable afterwards as :attr:`path`.
+                When omitted, the instance is runtime-only and ``save()`` does
+                not persist anything.
             reload: If true, reload the configured file before value reads and
                 save immediately after ``set()``.
             parser: Parser class used for ``path``. Pass ``None`` to infer the
@@ -273,7 +274,8 @@ class Confease:
         ``/etc/xdg`` on Linux and macOS) is loaded as read-only ``SYS`` values;
         earlier directories win. Malformed or unreadable system files are skipped
         with a :class:`ConfeaseWarning`. No directories or files are created until
-        the destination is written.
+        the destination is written. The instance reports these locations through
+        :attr:`path` and :attr:`system_paths`, and the name through :attr:`app`.
 
         Args:
             app: Application name; nonempty and without path separators.
@@ -299,6 +301,28 @@ class Confease:
     def app(self) -> str | None:
         """Return the bound application name, or ``None`` for explicit paths."""
         return None if self._locations is None else self._locations.app
+
+    @property
+    def path(self) -> Path | None:
+        """Return the destination file, or ``None`` for runtime-only configuration.
+
+        This is the file that ``load()``, ``save()``, ``edit_file()``,
+        ``reset()``, and ``restore()`` use, with ``~`` expanded. An explicit
+        relative path stays relative and resolves against the working
+        directory at each operation; :meth:`for_app` destinations are absolute.
+        Reading it never touches the filesystem or triggers a deferred load.
+        """
+        return self._path
+
+    @property
+    def system_paths(self) -> tuple[Path, ...]:
+        """Return the bound application's system configuration files.
+
+        Files are listed most important first and include files that do not
+        exist. The tuple is empty without a bound application. Reading it never
+        touches the filesystem or triggers a deferred load.
+        """
+        return self._site_configs()
 
     def _site_configs(self) -> tuple[Path, ...]:
         """Return system configuration files, most important first."""
@@ -416,7 +440,8 @@ class Confease:
         Raises:
             FileNotFoundError: If no path is available or the target file does
                 not exist.
-            ValueError: If the parser rejects the file shape or keys collide.
+            ValueError: If the file is not valid UTF-8 (text formats), the parser
+                rejects the file shape, or keys collide.
         """
         # param path allows to override the load file
         load_path = Path(path).expanduser() if path is not None else self._path

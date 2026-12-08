@@ -1,5 +1,7 @@
+import codecs
 import configparser
 import csv
+import io
 import json
 import tomllib
 import xml.etree.ElementTree as ET
@@ -40,6 +42,27 @@ def _dump_value(value: Any) -> str:
     """Serialize a scalar value as compact YAML text for flat formats."""
     dumped = yaml.safe_dump(value, default_flow_style=True).strip()
     return dumped.removesuffix("\n...")
+
+
+def _read_config_text(path: Path, data: bytes | None = None) -> str:
+    """Decode a configuration file as UTF-8 on every platform, whatever the locale.
+
+    One leading UTF-8 byte order mark is dropped. Newlines are left as stored.
+
+    Args:
+        path: File to read, also named in errors.
+        data: Bytes already read from ``path``; read from ``path`` when omitted.
+
+    Raises:
+        ValueError: If the bytes are not valid UTF-8.
+    """
+    raw = path.read_bytes() if data is None else data
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        offset = error.start + (len(codecs.BOM_UTF8) if raw.startswith(codecs.BOM_UTF8) else 0)
+        raise ValueError(f"Configuration file is not valid UTF-8: {path} (byte {offset}); "
+                         "save it as UTF-8") from error
 
 
 def _load_value(value: str) -> Any:
@@ -86,6 +109,12 @@ class Parser:
     Parser classes expose static ``save()`` and ``load()`` methods. ``Confease``
     calls parser classes directly and can infer a parser from
     :data:`PARSER_CLASSES` when ``parser=None`` is used.
+
+    Text formats (YAML, JSON, TOML, INI family, CSV) read files as UTF-8 on
+    every platform, independently of the system locale. A leading UTF-8 byte
+    order mark is accepted and ignored; other encodings raise ``ValueError``.
+    XML follows its own encoding declaration. Saves write UTF-8 and keep the
+    byte order mark of a destination that starts with one.
     """
 
     extensions: tuple[str, ...] = ()
@@ -139,14 +168,16 @@ class Yaml(Parser):
 
     @staticmethod
     def load(path: str | Path, **kwargs) -> dict[str, Any]:
-        """Read YAML data and require a top-level mapping.
+        """Read UTF-8 YAML data and require a top-level mapping.
+
+        A leading byte order mark is ignored.
 
         Raises:
-            ValueError: If the file does not contain a top-level mapping.
+            ValueError: If the file is not valid UTF-8 or does not contain a
+                top-level mapping.
         """
         load_path = Path(path).expanduser()
-        with load_path.open() as file:
-            data = yaml.load(file, Loader=ConfigurationLoader)
+        data = yaml.load(_read_config_text(load_path), Loader=ConfigurationLoader)
 
         if data is None:
             return {}
@@ -171,14 +202,16 @@ class Json(Parser):
 
     @staticmethod
     def load(path: str | Path, **kwargs) -> dict[str, Any]:
-        """Read JSON data and require a top-level mapping.
+        """Read UTF-8 JSON data and require a top-level mapping.
+
+        A leading byte order mark is ignored.
 
         Raises:
-            ValueError: If the file does not contain a top-level object.
+            ValueError: If the file is not valid UTF-8 or does not contain a
+                top-level object.
         """
         load_path = Path(path).expanduser()
-        with load_path.open() as file:
-            data = json.load(file, object_pairs_hook=_json_object)
+        data = json.loads(_read_config_text(load_path), object_pairs_hook=_json_object)
 
         if not isinstance(data, dict):
             raise ValueError(f"Configuration file must contain a key-value mapping: {load_path}")  # noqa: TRY004 - invalid document shape is a value error
@@ -201,9 +234,12 @@ class Toml(Parser):
 
     @staticmethod
     def load(path: str | Path, **kwargs) -> dict[str, Any]:
-        """Read TOML mapping data."""
-        with Path(path).expanduser().open("rb") as file:
-            return normalized(tomllib.load(file))
+        """Read UTF-8 TOML mapping data; a leading byte order mark is ignored.
+
+        Raises:
+            ValueError: If the file is not valid UTF-8 or not valid TOML.
+        """
+        return normalized(tomllib.loads(_read_config_text(Path(path).expanduser())))
 
 
 class Ini(Parser):
@@ -235,11 +271,16 @@ class Ini(Parser):
 
     @staticmethod
     def load(path: str | Path, **kwargs) -> dict[str, Any]:
-        """Read INI data and parse values from YAML scalar text."""
+        """Read UTF-8 INI data and parse values from YAML scalar text.
+
+        A leading byte order mark is ignored.
+
+        Raises:
+            ValueError: If the file is not valid UTF-8 or not valid INI.
+        """
         config = Ini._new_config()
         load_path = Path(path).expanduser()
-        with load_path.open() as file:
-            config.read_file(file)
+        config.read_string(_read_config_text(load_path), source=str(load_path))
 
         items = [(key, _load_value(value)) for key, value in config.defaults().items()]
         empty_sections = []
@@ -293,6 +334,9 @@ class Xml(Parser):
     @staticmethod
     def load(path: str | Path, **kwargs) -> dict[str, Any]:
         """Read XML data and validate the supported config shape.
+
+        The file's encoding declaration and byte order mark decide its
+        encoding, as the XML standard requires; UTF-8 is the default.
 
         Raises:
             ValueError: If the XML root, element names, required attributes, or
@@ -363,22 +407,24 @@ class Csv(Parser):
 
     @staticmethod
     def load(path: str | Path, **kwargs) -> dict[str, Any]:
-        """Read YAML-typed rows and reconstruct their dotted paths into a tree.
+        """Read UTF-8 YAML-typed rows and reconstruct their dotted paths into a tree.
+
+        A leading byte order mark is ignored.
 
         Raises:
-            ValueError: If the header is not exactly ``key,value`` or a row is
-                malformed, duplicates a logical path, or conflicts with a section.
+            ValueError: If the file is not valid UTF-8, the header is not exactly
+                ``key,value``, or a row is malformed, duplicates a logical path,
+                or conflicts with a section.
         """
         load_path = Path(path).expanduser()
-        with load_path.open(newline="") as file:
-            reader = csv.DictReader(file)
-            if reader.fieldnames != ["key", "value"]:
-                raise ValueError(f"CSV configuration file must use header: key,value: {load_path}")
-            items: list[tuple[str, Any]] = []
-            for row in reader:
-                if set(row) != {"key", "value"} or row["key"] in [None, ""] or row["value"] is None:
-                    raise ValueError(f"Malformed CSV configuration row: {row}")
-                items.append((str(row["key"]), _load_value(row["value"])))
+        reader = csv.DictReader(io.StringIO(_read_config_text(load_path), newline=""))
+        if reader.fieldnames != ["key", "value"]:
+            raise ValueError(f"CSV configuration file must use header: key,value: {load_path}")
+        items: list[tuple[str, Any]] = []
+        for row in reader:
+            if set(row) != {"key", "value"} or row["key"] in [None, ""] or row["value"] is None:
+                raise ValueError(f"Malformed CSV configuration row: {row}")
+            items.append((str(row["key"]), _load_value(row["value"])))
         return nest(flatten_items(items))
 
     @staticmethod

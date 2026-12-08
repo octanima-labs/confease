@@ -27,6 +27,24 @@ from confease import Confease, Json
 conf = Confease("settings.json", parser=Json)
 ```
 
+## Text Encoding
+
+YAML, JSON, TOML, INI-family, and CSV files are read as UTF-8 on every platform,
+whatever the system locale, so the same file gives the same configuration on
+Linux, macOS, and Windows. A leading UTF-8 byte order mark (BOM) is accepted and
+ignored, so the first key keeps its name.
+
+A file that is not valid UTF-8, such as one saved in a Windows legacy code page
+with non-ASCII text, fails to load with a `ValueError` naming the file and the
+first invalid byte. The previous configuration stays in place, and a system or
+registered file is skipped with a `ConfeaseWarning`. Re-save the file as UTF-8;
+see [Troubleshooting](troubleshooting.md).
+
+Saves write UTF-8. A destination that starts with a BOM keeps it; new files and
+files without one are written without a BOM. XML follows its own encoding
+declaration, as the XML standard requires. Template and backup restoration copy
+exact bytes.
+
 ## YAML
 
 YAML uses PyYAML and stores nested sections as ordinary YAML mappings:

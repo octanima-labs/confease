@@ -4,6 +4,7 @@ Semantic loaders remain authoritative. Document trees carry presentation only;
 they never participate in configuration source precedence.
 """
 
+import codecs
 import csv
 import io
 import json
@@ -40,6 +41,7 @@ from confease.parsers import (
     Yaml,
     _dump_value,
     _load_value,
+    _read_config_text,
 )
 from confease.pathvars import path_text
 
@@ -736,16 +738,24 @@ def install_draft(draft: Path, target: Path, *, create_only: bool = False, backu
 
 
 def save_document(parser: type[Parser], path: str | Path, data: Mapping[str, Any], *, backup: bool = False):
-    """Validate, reconcile the latest document, and replace it atomically."""
+    """Validate, reconcile the latest document, and replace it atomically.
+
+    The document is written as UTF-8, keeping the byte order mark of a
+    destination that starts with one. A destination that is not valid UTF-8
+    raises ``ValueError`` and is left unchanged.
+    """
     target = Path(path).expanduser()
     desired = normalized(data)
-    source = target.read_text() if target.exists() else ""
+    raw = target.read_bytes() if target.exists() else b""
+    bom = raw.startswith(codecs.BOM_UTF8)
+    # Universal newlines, as text-mode reads gave the renderers before.
+    source = _read_config_text(target, raw).replace("\r\n", "\n").replace("\r", "\n")
     values = normalized(parser.load(target)) if target.exists() else {}
     text = render_document(parser, source, values, desired)
     target.parent.mkdir(parents=True, exist_ok=True)
     draft = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig" if bom else "utf-8", dir=target.parent,
                                          prefix=f".{target.name}.", suffix=target.suffix,
                                          delete=False, newline="") as file:
             draft = Path(file.name)
