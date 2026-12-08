@@ -4,6 +4,9 @@ Linux, macOS, and other non-Windows systems follow the XDG Base Directory
 specification (``~/.config/<app>``, ``$XDG_CONFIG_HOME``, ``$XDG_CONFIG_DIRS``,
 ``$XDG_STATE_HOME``). Windows uses platformdirs' native defaults. No author
 directory level is added on any platform.
+
+This module is internal. Applications read an instance's locations through
+``Confease.path``, ``Confease.system_paths``, and ``Confease.app``.
 """
 
 import os

@@ -206,6 +206,20 @@ with a `ConfeaseWarning`. System values persist across `load()` and automatic
 reloads and are never saved to the user file. `conf.app` returns the bound name,
 or `None` for configurations constructed from an explicit path.
 
+Read an instance's locations instead of recomputing them:
+
+```python
+conf = Confease.for_app("myapp", autoload=False)
+conf.path          # ~/.config/myapp/config.yaml (expanded), the editable destination
+conf.system_paths  # (/etc/xdg/myapp/config.yaml,), most important first, existing or not
+inventory = conf.path.parent.joinpath("inventory.yaml")
+```
+
+`path` is the file that `load()`, `save()`, `edit_file()`, `reset()`, and `restore()`
+use, with `~` expanded. It is `None` for runtime-only configuration, and an explicit
+relative path stays relative. `system_paths` is empty without a bound application.
+Both are read-only and never touch the filesystem or trigger a deferred load.
+
 Pass in-code defaults through `items`, a dictionary supporting arbitrary-depth nested
 sections. Omitted `items`, `items=None`, and `items={}` provide no defaults;
 other input types raise `TypeError`. Configuration keys can use any constructor

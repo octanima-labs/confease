@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Read-only `Confease.path` and `Confease.system_paths` report the destination file (`None` for runtime-only configuration) and a bound application's system configuration files, most important first. Reading them never touches the filesystem or triggers a deferred load, so applications no longer need `confease.locations`, which is internal.
+
 ## [7.1.0] - 2026-12-06
 
 ### Added
