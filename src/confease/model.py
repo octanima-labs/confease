@@ -440,7 +440,8 @@ class Confease:
         Raises:
             FileNotFoundError: If no path is available or the target file does
                 not exist.
-            ValueError: If the parser rejects the file shape or keys collide.
+            ValueError: If the file is not valid UTF-8 (text formats), the parser
+                rejects the file shape, or keys collide.
         """
         # param path allows to override the load file
         load_path = Path(path).expanduser() if path is not None else self._path

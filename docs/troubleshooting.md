@@ -88,6 +88,21 @@ This requires the external executable and edits the real file. Invalid saves
 remain on disk; fix them before `load()` or automatic reload. The explicit
 external choice does not change the CLI's embedded editor.
 
+## A File Is Not Valid UTF-8
+
+`Configuration file is not valid UTF-8: PATH (byte N); save it as UTF-8` means the
+file uses another encoding, usually a Windows legacy code page such as cp1252,
+and contains non-ASCII text. Configuration files are read as UTF-8 on every
+platform. Re-save the file as UTF-8 in your editor, or convert it in PowerShell:
+
+```powershell
+(Get-Content conf.yaml -Encoding Default) | Set-Content conf.yaml -Encoding utf8
+```
+
+Windows PowerShell 5's `-Encoding utf8` writes a byte order mark; that is fine,
+because Confease ignores it on load and keeps it on save. A system or registered
+file in another encoding is skipped with a `ConfeaseWarning` instead of failing.
+
 ## Template Restoration Fails
 
 Template defaults are read without creating the target. Call `reset()` explicitly only when you want to overwrite the target with the exact template content. Check that the template exists, is valid for the configured parser, and uses supported keys. Invalid or missing templates leave previous file content and entries unchanged. A template-backed runtime-only configuration needs a target path before it can restore a file.

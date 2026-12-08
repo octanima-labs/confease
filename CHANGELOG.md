@@ -11,6 +11,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Read-only `Confease.path` and `Confease.system_paths` report the destination file (`None` for runtime-only configuration) and a bound application's system configuration files, most important first. Reading them never touches the filesystem or triggers a deferred load, so applications no longer need `confease.locations`, which is internal.
 
+### Fixed
+
+- YAML, JSON, TOML, INI-family, and CSV files are read as UTF-8 on every platform, whatever the system locale. On Windows, a file starting with a UTF-8 byte order mark (as written by PowerShell 5 `Set-Content -Encoding utf8`) no longer loses its first key, UTF-8 files with non-ASCII text (`José`) no longer load garbled, and saving such values no longer fails with "Values cannot be faithfully represented".
+- Saves keep the byte order mark of a destination that starts with one; new files are still written without one.
+
+### Breaking Changes
+
+- Windows only: a configuration file saved in a legacy code page (such as cp1252) with non-ASCII text, which loaded until now, fails with `ValueError: Configuration file is not valid UTF-8: PATH (byte N); save it as UTF-8`, and a system or registered file like that is skipped with a `ConfeaseWarning`. Re-save it as UTF-8. ASCII-only files are unaffected. XML keeps following its encoding declaration.
+
 ## [7.1.0] - 2026-12-06
 
 ### Added

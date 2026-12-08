@@ -701,6 +701,14 @@ supported value domain. TOML has no null value, and JSON does not support native
 Python dates, for example. Unsupported values fail saving before replacement;
 values are not silently stringified and no TOML null markers are introduced.
 
+### Text Encoding
+
+YAML, JSON, TOML, INI-family, and CSV files are read as UTF-8 on every platform,
+whatever the system locale. A leading UTF-8 byte order mark is ignored on load and
+kept on save; new files are written without one. Files in other encodings, such as
+a Windows legacy code page with non-ASCII text, fail to load with a `ValueError`
+naming the file; re-save them as UTF-8. XML follows its own encoding declaration.
+
 ### CSV Loader Migration
 
 Direct `Csv.load()` now returns nested dictionaries rather than flat dotted keys:
