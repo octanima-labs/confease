@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [8.1.0] - 2026-12-12
+
 ### Added
 
 - Keyword-only `keyed_lists` option for `Confease(...)` and `Confease.for_app()`, with the exported `KeyedList(key, fixed=())` declaration. A declared list combines the elements of every origin (defaults, system files, user values, registered files, environment, and CLI), matched by the key field, instead of the highest origin replacing it: elements keep the position of the lowest origin that declares them, and higher origins replace only the fields they define. Fixed fields, such as a path, cannot be changed by higher origins. Invalid values (not a list of mappings, a missing or repeated key, a changed fixed field) raise `ValueError` with the key, element, field, and origins, and system or registered files are skipped with a `ConfeaseWarning`. User-only saves write only the user's own elements; the validator and full saves see the combined list. Undeclared lists keep being replaced whole.
