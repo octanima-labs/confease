@@ -1,5 +1,6 @@
 from confease.editing import ConfigRejected
 from confease.editors import TextEditor
+from confease.keyed import KeyedList
 from confease.model import (
     CLI,
     DEF,
@@ -61,6 +62,7 @@ __all__ = [
     "Csv",
     "Ini",
     "Json",
+    "KeyedList",
     "Parser",
     "TextEditor",
     "Toml",

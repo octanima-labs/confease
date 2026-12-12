@@ -369,7 +369,7 @@ text rather than origin-filtered values. The `user_only` parameter on `save()` i
 ## Limitations
 
 - Dots are reserved path separators; empty segments, duplicate logical paths, and scalar/section collisions at any depth are rejected.
-- Lists remain whole values without indexed configuration paths. Empty mappings retain presence and origins.
+- Lists remain whole values without indexed configuration paths, replaced by the highest origin unless declared through `keyed_lists` (see {class}`confease.KeyedList`), which combines every origin's elements by a key field. Empty mappings retain presence and origins.
 - Persistence requires values supported by the target format; TOML nulls and JSON native Python dates are unsupported.
 - Environment loading only considers keys already known from defaults or loaded files.
 - `save()` writes only `USR` entries by default; use `save(user_only=False)` to write the full effective configuration.

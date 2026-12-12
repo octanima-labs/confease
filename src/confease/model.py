@@ -27,6 +27,7 @@ from confease.editing import (
     read_text,
     text_validator,
 )
+from confease.keyed import Contribution, KeyedList, fold
 from confease.locations import DEFAULT_FILENAME, AppLocations, app_locations
 from confease.mappings import (
     flatten,
@@ -74,7 +75,13 @@ class Confitem:
     ``Confease`` stores effective configuration as ``Confitem`` leaves. Nested
     values use dotted keys such as ``"database.host"`` while preserving the
     original Python value type.
+
+    Items of keyed lists also keep every source's contribution, so later
+    sources can be combined with earlier ones regardless of arrival order.
     """
+
+    _contributions: tuple[Contribution, ...] | None = None
+    _element_origins: dict[str, dict[Any, str]] | None = None
 
     def __init__(self, key: str, value: Any, origin: str):
         """Create a configuration item.
@@ -95,6 +102,27 @@ class Confitem:
             self._origin = origin
         else:
             raise ValueError(f"Unknown origin '{origin}'. Allowed: {ORIGINS}")
+
+    @classmethod
+    def _keyed(cls, key: str, spec: KeyedList, previous: 'Confitem | None',
+               contribution: Contribution, priority: Callable[[str], int]) -> 'Confitem':
+        """Return a keyed-list item with ``contribution`` replacing its source's earlier one.
+
+        Raises:
+            ValueError: If the combined contributions break the keyed-list rules.
+        """
+        contributions = list(previous._contributions or ()) if previous is not None else []
+        for index, existing in enumerate(contributions):
+            if existing.source == contribution.source:
+                contributions[index] = contribution
+                break
+        else:
+            contributions.append(contribution)
+        combined = fold(key, spec, contributions, priority)
+        item = cls(key, combined.value, combined.origin)
+        item._contributions = tuple(contributions)
+        item._element_origins = combined.element_origins
+        return item
     
     @property
     def key(self):
@@ -103,7 +131,9 @@ class Confitem:
     
     @property
     def value(self):
-        """Return the stored value without coercion."""
+        """Return the stored value without coercion; keyed lists return a copy."""
+        if self._contributions is not None:
+            return copy.deepcopy(self._value)
         return self._value
 
     @property
@@ -143,7 +173,10 @@ class Confease:
     descendants populate them. Mapping/non-mapping structural changes are
     rejected, while ordinary leaf type changes remain valid. Parsers encode
     hierarchy for their format and return canonical nested mappings on load.
-    Dots are reserved path separators; lists remain whole values.
+    Dots are reserved path separators. Lists are whole values replaced by the
+    winning origin, unless declared in ``keyed_lists``: those combine every
+    origin's elements by a key field (see :class:`KeyedList`) and stay single
+    leaves without indexed paths.
     """
 
     def __init__(
@@ -158,6 +191,7 @@ class Confease:
         *,
         autoload: bool = True,
         validator: Callable[[dict[str, Any]], object] | None = None,
+        keyed_lists: Mapping[str, KeyedList] | None = None,
         _locations: AppLocations | None = None,
     ):
         """Initialize a configuration object.
@@ -202,21 +236,38 @@ class Confease:
                 rejected destination. Because the whole effective configuration is
                 judged, an invalid system file, environment variable, or CLI value
                 can make every candidate fail. ``None`` disables validation.
+            keyed_lists: Optional mapping from a scalar or dotted configuration
+                key to a :class:`KeyedList` declaration. Those lists combine the
+                elements of every origin, matched by the declared key field, in
+                increasing precedence; other lists stay whole values. Each origin
+                must supply a list of mappings with a unique, nonempty string key
+                per element, and may not change a fixed field. Invalid values are
+                reported as ``ValueError`` by the operation that introduces them:
+                ``load()``, ``set()``, ``edit_file()``, ``restore()``, and
+                ``reset()`` raise and keep the previous configuration, and system
+                or registered files are skipped with a :class:`ConfeaseWarning`.
+                A lower-precedence registered file merged after a conflicting
+                user value is therefore the one skipped. Keyed-list errors are
+                reported before ``validator`` runs. ``None`` declares none.
             _locations: Internal application binding set by :meth:`for_app`.
 
         Raises:
             AttributeError: If both ``template`` and nonempty ``items`` are given.
             TypeError: If ``items`` is neither a dictionary nor ``None``, if
-                ``validator`` is neither callable nor ``None``, or a
-                legacy/unknown constructor keyword is supplied.
+                ``validator`` is neither callable nor ``None``, if
+                ``keyed_lists`` is not a mapping of string keys to
+                :class:`KeyedList`, or a legacy/unknown constructor keyword is
+                supplied.
             FileNotFoundError: If the configured template is missing.
-            ValueError: If the parser or source preference is invalid.
+            ValueError: If the parser, source preference, or a ``keyed_lists``
+                key is invalid, or a default breaks the keyed-list rules.
         """
         if items is not None and not isinstance(items, dict):
             raise TypeError("items must be a dictionary or None")
         if validator is not None and not callable(validator):
             raise TypeError("validator must be callable or None")
         self._validator = validator
+        self._keyed = self._keyed_declarations(keyed_lists)
         items = {} if items is None else items
         if path is None:
             self._path: Path | None = None
@@ -225,10 +276,11 @@ class Confease:
             self._path = Path(path).expanduser()
         self._reload = bool(reload) # if reload, changes are saved instantly and each time conf is accessed, it is readed from file; in this way the conf 'reloads' itself
         self._backup = bool(backup)
-        self._defaults: list[Confitem] = [Confitem(k, v, DEF) for k, v in self._flatten_mapping(items).items()]
+        self._preference: list[str] | None = None
+        self.preference = preference
+        self._defaults: list[Confitem] = self._default_entries(items)
         self._entries: list[Confitem] | None = None
         self._user: dict[str, Any] | None = None
-        self._preference: list[str] | None = None
         self._template: Path | None = None
         self._parser: type[Parser]
         self._locations = _locations
@@ -236,8 +288,6 @@ class Confease:
         self._overlay_env = False
         self._overlay_cli: dict[str, Any] = {}
         self.editor: Any = TuiEditor()
-        self.preference = preference
-
 
         if template:
             if not items:
@@ -256,8 +306,7 @@ class Confease:
                 raise ValueError(f"Unknown parser '{parser}'. Allowed: {PARSERS}")
 
         if self._template is not None:
-            self._defaults = [Confitem(key, value, DEF) for key, value in
-                              self._flatten_mapping(self._parser.load(self._template)).items()]
+            self._defaults = self._default_entries(self._parser.load(self._template))
 
         if autoload and self._path is not None and (
                 self._path.exists() or any(path.exists() for path in self._site_configs())):
@@ -282,7 +331,10 @@ class Confease:
             filename: Bare configuration file name. Its suffix selects the parser
                 unless ``parser`` is supplied.
             **options: Constructor keyword options other than ``path``, such
-                as ``items``, ``autoload``, or ``validator``.
+                as ``items``, ``autoload``, ``validator``, or ``keyed_lists``.
+                Keyed lists combine the system files' elements with the user's,
+                and a system file that breaks their rules is skipped with a
+                :class:`ConfeaseWarning`.
 
         Returns:
             An application-bound ``Confease`` instance.
@@ -401,13 +453,53 @@ class Confease:
         paths = self._path_defaults()
         return {key: path_text(value, contract=key in paths) for key, value in data.items()}
 
+    @staticmethod
+    def _keyed_declarations(keyed_lists: Mapping[str, KeyedList] | None) -> dict[str, KeyedList]:
+        """Validate the ``keyed_lists`` option and return it as a plain dict."""
+        if keyed_lists is None:
+            return {}
+        if not isinstance(keyed_lists, Mapping):
+            raise TypeError("keyed_lists must be a mapping of configuration keys to KeyedList, or None")
+        for key, spec in keyed_lists.items():
+            if not isinstance(key, str):
+                raise TypeError(f"keyed_lists keys must be strings, got {key!r}")
+            if not isinstance(spec, KeyedList):
+                raise TypeError(f"keyed_lists[{key!r}] must be a KeyedList, got {spec!r}")
+        validate_paths(keyed_lists)
+        return dict(keyed_lists)
+
+    def _check_keyed_shapes(self, incoming: Mapping[str, Any]):
+        """Reject mappings for keyed lists before they flatten into sections."""
+        for key in self._keyed:
+            if isinstance(incoming.get(key), Mapping) or any(
+                    name.startswith(f"{key}.") for name in incoming):
+                raise ValueError(f"Keyed list {key} must be a list of mappings, got a mapping")
+
+    def _default_entries(self, data: Mapping[str, Any]) -> list[Confitem]:
+        """Return default-origin leaves, combining declared keyed lists."""
+        flat = self._flatten_mapping(data)
+        self._check_keyed_shapes(flat)
+        return [Confitem._keyed(key, self._keyed[key], None,
+                                Contribution(DEF, DEF, copy.deepcopy(value)), self._origin_priority)
+                if key in self._keyed else Confitem(key, value, DEF)
+                for key, value in flat.items()]
+
     def _merge_entries(self, entries: list[Confitem], data: Mapping[str, Any],
-                       origin: str, *, force: bool = False) -> list[Confitem]:
+                       origin: str, *, force: bool = False, source: str | None = None) -> list[Confitem]:
         """Stage a structurally compatible overlay before publishing any leaves.
 
         Overrides of path-typed defaults are expanded into the default's path type.
+        Keyed lists ignore ``force`` and precedence here: ``data`` replaces the
+        earlier contribution of ``source`` (``default``, ``system:<path>``,
+        ``user``, ``file:<path>``, ``env``, ``cli``; derived from ``origin`` when
+        omitted), or is appended, and the item is recombined.
+
+        Raises:
+            ValueError: On structural conflicts or keyed-list rule violations.
         """
+        source = origin if source is None else source
         incoming = self._flatten_mapping(data)
+        self._check_keyed_shapes(incoming)
         paths = self._path_defaults()
         if paths:
             incoming = {key: expand_path(paths[key], value) if key in paths else value
@@ -416,7 +508,12 @@ class Confease:
         validate_merge({key: entry.value for key, entry in current.items()}, incoming)
         for key, value in incoming.items():
             previous = current.get(key)
-            if (previous is None or force
+            spec = self._keyed.get(key)
+            if spec is not None:
+                current[key] = Confitem._keyed(key, spec, previous,
+                                               Contribution(origin, source, copy.deepcopy(value)),
+                                               self._origin_priority)
+            elif (previous is None or force
                     or self._origin_priority(origin) <= self._origin_priority(previous.origin)):
                 current[key] = Confitem(key, value, origin)
         effective = normalize_flat({key: entry.value for key, entry in current.items()})
@@ -466,15 +563,15 @@ class Confease:
         entries = list(self._defaults if defaults is None else defaults)
         for path in reversed(self._site_configs()):
             if path.exists():
-                entries = self._merge_file(entries, path, self._parser, SYS)
+                entries = self._merge_file(entries, path, self._parser, SYS, f"{SYS}:{path}")
         if data is not None:
-            entries = self._merge_entries(entries, data, USR, force=True)
+            entries = self._merge_entries(entries, data, USR, force=True, source=USR)
         for path, parser, origin in self._overlay_files:
-            entries = self._merge_file(entries, path, parser, origin)
+            entries = self._merge_file(entries, path, parser, origin, self._file_source(path))
         if self._overlay_env:
-            entries = self._merge_entries(entries, self._env_data(entries), ENV)
+            entries = self._merge_entries(entries, self._env_data(entries), ENV, source=ENV)
         if self._overlay_cli:
-            entries = self._merge_entries(entries, self._overlay_cli, CLI)
+            entries = self._merge_entries(entries, self._overlay_cli, CLI, source=CLI)
         return _Snapshot(entries, {} if data is None else self._flatten_mapping(data))
 
     def _publish(self, snapshot: _Snapshot):
@@ -507,11 +604,16 @@ class Confease:
         """Rebuild entries like ``_entries_for_load`` and apply the application validator."""
         return self._validated(self._entries_for_load(data, defaults))
 
+    @staticmethod
+    def _file_source(path: Path) -> str:
+        """Identify a registered file's keyed-list contribution."""
+        return f"file:{path.resolve()}"
+
     def _merge_file(self, entries: list[Confitem], path: Path, parser: type[Parser],
-                    origin: str) -> list[Confitem]:
+                    origin: str, source: str) -> list[Confitem]:
         """Merge a layered file, or warn and keep ``entries`` when it is unusable."""
         try:
-            return self._merge_entries(entries, parser.load(path), origin)
+            return self._merge_entries(entries, parser.load(path), origin, source=source)
         except (OSError, *VALIDATION_ERRORS) as error:
             warnings.warn(f"Skipping configuration file {path}: {error}", ConfeaseWarning, stacklevel=2)
             return entries
@@ -634,7 +736,7 @@ class Confease:
             shutil.copyfile(self._template, draft_path)
             # Validate the exact copied document before installing it.
             values = self._flatten_mapping(self._parser.load(draft_path))
-            defaults = [Confitem(key, value, DEF) for key, value in values.items()]
+            defaults = self._default_entries(values)
             snapshot = self._staged(values, defaults)
             install_draft(draft_path, self._path, backup=self._backup_enabled(backup))
         finally:
@@ -740,6 +842,54 @@ class Confease:
                 return entry
         return None
 
+    def element_origins(self, key: str) -> dict[str, dict[Any, str]] | None:
+        """Return the origin of every field of a keyed list's effective elements.
+
+        Args:
+            key: Configuration key declared in ``keyed_lists``.
+
+        Returns:
+            Each element's key mapped to a dict from its fields to the origin
+            of their effective values, in the list's order. The key field
+            reports the lowest-precedence origin that declares the element.
+            ``None`` when ``key`` is not a keyed list or has no value.
+        """
+        item = self.get_item(key)
+        if item is None or item._element_origins is None:
+            return None
+        return {name: dict(fields) for name, fields in item._element_origins.items()}
+
+    def get_user(self, key: str, default: Any = None) -> Any:
+        """Return the user layer's value or section, as a user-only ``save()`` writes it.
+
+        Values shadowed by other origins are returned, while values supplied
+        only by defaults, system files, registered files, environment, or CLI
+        are not. Keyed lists return the user's own elements without combining
+        them with other origins. Loading follows the same rules as ``get()``.
+
+        Args:
+            key: Scalar key, dotted nested key, or section name.
+            default: Value returned when the user layer does not define ``key``.
+
+        Returns:
+            A copy of the stored value, a plain nested dictionary snapshot for
+            sections, or ``default``.
+        """
+        self._validate_key(key)
+        if self._entries is None:
+            self._ensure_entries()
+        elif self._reload:
+            self.load()
+        user = self._user or {}
+        if key in user:
+            value = user[key]
+        else:
+            prefix = f"{key}."
+            section = {name.removeprefix(prefix): value for name, value in user.items()
+                       if name.startswith(prefix)}
+            value = self._nest_mapping(section) if section else None
+        return default if value is None else copy.deepcopy(value)
+
     def _get_section(self, key: str) -> dict[str, Any] | None:
         """Reconstruct descendants as a nested plain dict, or None when absent."""
         if self._entries is None:
@@ -773,7 +923,7 @@ class Confease:
             ConfigRejected: If an automatic save is rejected by the validator.
         """
         self._ensure_entries()
-        entries = self._merge_entries(self._entries or [], {key: value}, USR, force=True)
+        entries = self._merge_entries(self._entries or [], {key: value}, USR, force=True, source=USR)
         user = self._user or {}
         incoming = self._persistable(self._flatten_mapping({key: value}))
         validate_merge(user, incoming)
@@ -1051,7 +1201,8 @@ class Confease:
                 raise ValueError(f"Unknown parser for '{load_path}'. Allowed: {PARSERS}")
 
             origin = self._file_origin(load_path)
-            staged = self._merge_entries(staged, parser.load(load_path), origin)
+            staged = self._merge_entries(staged, parser.load(load_path), origin,
+                                         source=self._file_source(load_path))
             registrations.append((load_path, parser, origin))
         for registration in registrations:
             target = registration[0].resolve()
@@ -1072,7 +1223,7 @@ class Confease:
         self._ensure_entries()
         data = self._flatten_mapping(
             {key: value for key, value in vars(namespace).items() if value is not None})
-        staged = self._merge_entries(self._entries or [], data, CLI)
+        staged = self._merge_entries(self._entries or [], data, CLI, source=CLI)
         self._overlay_cli = normalize_flat({**self._overlay_cli, **data})
         self._entries = staged
 
@@ -1086,5 +1237,5 @@ class Confease:
         """
         self._ensure_entries()
         entries = self._entries or []
-        self._entries = self._merge_entries(entries, self._env_data(entries), ENV)
+        self._entries = self._merge_entries(entries, self._env_data(entries), ENV, source=ENV)
         self._overlay_env = True

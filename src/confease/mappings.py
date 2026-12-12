@@ -1,6 +1,8 @@
 """Format-independent configuration paths and canonical nested mappings.
 
-Dots separate path segments. Lists are whole values; empty mappings retain
+Dots separate path segments. Lists are whole values without indexed paths;
+lists declared as keyed lists also stay single leaves, and ``Confease``
+combines them across origins (see ``confease.keyed``). Empty mappings retain
 their presence until compatible descendants populate them.
 """
 

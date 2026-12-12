@@ -44,6 +44,12 @@ Confease
    :special-members: __getitem__, __setitem__
    :exclude-members: __weakref__
 
+KeyedList
+---------
+
+.. autoclass:: KeyedList
+   :exclude-members: __weakref__, __init__
+
 Confitem
 --------
 

@@ -521,7 +521,8 @@ as `a.b = 1` alongside `a.b.c = 2` are rejected. Literal-dot escaping is not sup
 Empty mappings are retained: `conf.set("units", {})` makes `conf["units"]` return
 `{}`, distinct from an absent key, and gives that mapping a user origin. Lists
 remain whole values, including lists containing mappings; there are no indexed
-configuration paths such as `units.0.name`.
+configuration paths such as `units.0.name`. The highest-precedence origin's list
+replaces the others unless the key is declared as a [keyed list](#keyed-lists).
 
 Delete a leaf or a section explicitly:
 
@@ -581,6 +582,84 @@ conf.load_sources(args, "conf.yaml", preference=["cli", "env", "user", "default"
 ```
 
 Omitted origins are appended after the origins you provide.
+
+## Keyed Lists
+
+Registries such as a list of named sources can combine every origin's elements
+instead of letting the highest origin replace the whole list. Declare the key
+and the field that identifies each element:
+
+```python
+from confease import Confease, KeyedList
+
+conf = Confease.for_app(
+    "aplet",
+    keyed_lists={"SOURCES": KeyedList("name", fixed=("path",))},
+)
+```
+
+With this system file (`/etc/xdg/aplet/config.yaml`):
+
+```yaml
+SOURCES:
+  - name: family
+    path: /srv/family.yml
+    exclude: [steam]
+```
+
+and this user file (`~/.config/aplet/config.yaml`):
+
+```yaml
+SOURCES:
+  - name: family
+    exclude: [docker]
+  - name: alice
+    path: ~/alice.yml
+```
+
+the effective list is:
+
+```python
+conf["SOURCES"]
+# [{"name": "family", "path": "/srv/family.yml", "exclude": ["docker"]},
+#  {"name": "alice", "path": "~/alice.yml"}]
+conf.get_item("SOURCES").origin   # "user", the highest contributing origin
+conf.element_origins("SOURCES")
+# {"family": {"name": "system", "path": "system", "exclude": "user"},
+#  "alice": {"name": "user", "path": "user"}}
+conf.get_user("SOURCES")          # the user file's two elements, as written
+```
+
+Rules, applied in increasing precedence under the active `preference`:
+
+- Elements are matched by the key field. An element keeps the position of the
+  lowest origin that declares it; elements only higher origins declare follow
+  in each origin's order.
+- A higher element replaces the fields it defines, whole, and keeps the lower
+  values of the fields it omits. It cannot remove an element or a field; use
+  explicit values such as `enabled: false`.
+- Fixed fields keep their first value. Repeating it is fine; a different value
+  is an error naming the key, element, field, and both origins.
+- Every origin's value must be a list of mappings with a unique, nonempty string
+  key per element.
+
+Invalid values raise `ValueError` from the operation that introduces them
+(`load()`, `set()`, `restore()`, `reset()`, `edit_file()`), keeping the previous
+configuration; the embedded editor reports them in the same session, before the
+application validator runs. System and registered files that break the rules are
+skipped with a `ConfeaseWarning`.
+
+`set()` replaces only the user's elements, and a user-only `save()` writes them
+exactly as assigned, never copying system elements. `save(user_only=False)`
+writes the combined list. The `validator` receives the combined list.
+`get_user(key)` works for any key or section and returns what a user-only save
+writes, which helps when adding or removing only the user's own elements:
+
+```python
+mine = conf.get_user("SOURCES", [])
+conf["SOURCES"] = [*mine, {"name": "bob", "path": "~/bob.yml"}]
+conf.save()
+```
 
 ## Environment Variables
 
