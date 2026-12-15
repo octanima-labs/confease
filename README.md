@@ -780,6 +780,11 @@ supported value domain. TOML has no null value, and JSON does not support native
 Python dates, for example. Unsupported values fail saving before replacement;
 values are not silently stringified and no TOML null markers are introduced.
 
+YAML text (YAML files, YAML-typed values, environment variables, and `confease`
+assignments) is parsed with PyYAML's libyaml C parser when PyYAML provides it,
+which is several times faster, and with the pure-Python parser otherwise. Results
+and error messages are identical either way.
+
 ### Text Encoding
 
 YAML, JSON, TOML, INI-family, and CSV files are read as UTF-8 on every platform,

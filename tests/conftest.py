@@ -13,3 +13,14 @@ def isolated_xdg(tmp_path, monkeypatch):
     for name, path in dirs.items():
         monkeypatch.setenv(name, str(path))
     return dirs
+
+
+@pytest.fixture(params=["libyaml", "python"])
+def yaml_loader(request, monkeypatch):
+    """Run a test with PyYAML's C parser and again with the forced pure-Python fallback."""
+    from confease import parsers
+
+    if request.param == "libyaml" and not parsers.HAS_LIBYAML:
+        pytest.skip("PyYAML is built without libyaml")
+    monkeypatch.setattr(parsers, "HAS_LIBYAML", request.param == "libyaml")
+    return request.param

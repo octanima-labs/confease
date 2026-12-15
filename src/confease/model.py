@@ -15,7 +15,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import yaml
 from edital import TuiEditor
 
 from confease.backups import create_backup, latest_backup
@@ -37,7 +36,7 @@ from confease.mappings import (
     validate_merge,
     validate_paths,
 )
-from confease.parsers import PARSER_CLASSES, PARSERS, Parser, Yaml
+from confease.parsers import PARSER_CLASSES, PARSERS, Parser, Yaml, _yaml_load
 from confease.pathvars import expand_path, path_text
 
 CLI = 'cli' # cli params
@@ -621,7 +620,7 @@ class Confease:
     @staticmethod
     def _env_data(entries: list[Confitem]) -> dict[str, Any]:
         """Read environment variables named after known keys as YAML values."""
-        return {key: yaml.safe_load(os.environ[key])
+        return {key: _yaml_load(os.environ[key], strict=False)
                 for key in {entry.key for entry in entries} if key in os.environ}
 
     def _initialize_entries(self):
