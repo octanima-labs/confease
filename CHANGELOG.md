@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [8.1.1] - 2026-12-15
+
+### Changed
+
+- YAML files, YAML-typed INI, CSV, and XML values, environment variables, and `confease` assignments are parsed with PyYAML's libyaml C parser when PyYAML provides it, about 6 to 10 times faster on typical configuration files. Values, duplicate-key errors, and syntax-error messages (including the source excerpt) are unchanged; without libyaml, Confease uses the pure-Python parser as before.
+
 ## [8.1.0] - 2026-12-12
 
 ### Added
