@@ -66,14 +66,23 @@ def _read_config_text(path: Path, data: bytes | None = None) -> str:
 
 
 def _load_value(value: str) -> Any:
-    """Parse YAML scalar text back into a Python value."""
-    return yaml.load(value, Loader=ConfigurationLoader)
+    """Parse YAML scalar text back into a Python value, rejecting duplicate keys."""
+    return _yaml_load(value, strict=True)
 
 
-class ConfigurationLoader(yaml.SafeLoader):
-    """Retain safe YAML semantics while rejecting duplicate explicit keys."""
+class ConfigurationConstructor(yaml.constructor.SafeConstructor):
+    """Safe YAML construction that rejects duplicate explicit mapping keys.
+
+    Merge keys (``<<``) are exempt. Composed with either PyYAML parser, so both
+    loaders share one duplicate check.
+    """
 
     def construct_mapping(self, node, deep=False):
+        """Construct a mapping after checking its scalar keys for duplicates.
+
+        Raises:
+            ValueError: If a scalar key appears more than once in the mapping.
+        """
         keys = set()
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
@@ -84,6 +93,78 @@ class ConfigurationLoader(yaml.SafeLoader):
                     raise ValueError(f"Duplicate configuration key: {key}")
                 keys.add(key)
         return super().construct_mapping(node, deep=deep)
+
+
+class _PyConfigurationLoader(yaml.reader.Reader, yaml.scanner.Scanner, yaml.parser.Parser,
+                             yaml.composer.Composer, ConfigurationConstructor, yaml.resolver.Resolver):
+    """Pure-Python ``SafeLoader`` stack with duplicate-key rejection; the reference parser."""
+
+    def __init__(self, stream):
+        yaml.reader.Reader.__init__(self, stream)
+        yaml.scanner.Scanner.__init__(self)
+        yaml.parser.Parser.__init__(self)
+        yaml.composer.Composer.__init__(self)
+        ConfigurationConstructor.__init__(self)
+        yaml.resolver.Resolver.__init__(self)
+
+
+# Whether PyYAML's libyaml C parser is available; tests clear it to force the fallback.
+HAS_LIBYAML: bool
+# Duplicate-rejecting and plain safe loaders, on the C parser when available.
+ConfigurationLoader: type
+_SafeLoader: type
+try:
+    from yaml._yaml import CParser
+except ImportError:  # PyYAML built without libyaml
+    HAS_LIBYAML = False
+    ConfigurationLoader = _PyConfigurationLoader
+    _SafeLoader = yaml.SafeLoader
+else:
+    HAS_LIBYAML = True
+
+    class _CConfigurationLoader(CParser, ConfigurationConstructor, yaml.resolver.Resolver):
+        """libyaml C parser with duplicate-key rejection; used when available."""
+
+        def __init__(self, stream):
+            CParser.__init__(self, stream)
+            ConfigurationConstructor.__init__(self)
+            yaml.resolver.Resolver.__init__(self)
+
+    ConfigurationLoader = _CConfigurationLoader
+    _SafeLoader = yaml.CSafeLoader
+
+_LOADERS: dict[bool, tuple[type, type]] = {
+    True: (ConfigurationLoader, _PyConfigurationLoader),
+    False: (_SafeLoader, yaml.SafeLoader),
+}
+"""Fast and reference loaders, keyed by whether duplicate keys are rejected."""
+
+
+def _yaml_load(text: str, *, strict: bool) -> Any:
+    """Safely parse YAML text, with libyaml's speed when available.
+
+    The C parser is used while :data:`HAS_LIBYAML` is true. On a YAML error it
+    parses the text again with the pure-Python parser, so error messages, marks,
+    and source excerpts match the reference parser; only failing input pays for
+    the second parse, and the reference result wins if the parsers disagree.
+
+    Args:
+        text: YAML document text.
+        strict: Reject duplicate mapping keys, as for configuration files and
+            encoded values; otherwise the last duplicate wins, as for
+            environment and command-line values.
+
+    Raises:
+        yaml.YAMLError: If the text is not valid safe YAML.
+        ValueError: If ``strict`` and a mapping repeats a key.
+    """
+    fast, reference = _LOADERS[strict]
+    if not HAS_LIBYAML:
+        return yaml.load(text, Loader=reference)
+    try:
+        return yaml.load(text, Loader=fast)
+    except yaml.YAMLError:
+        return yaml.load(text, Loader=reference)
 
 
 def _json_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -177,7 +258,7 @@ class Yaml(Parser):
                 top-level mapping.
         """
         load_path = Path(path).expanduser()
-        data = yaml.load(_read_config_text(load_path), Loader=ConfigurationLoader)
+        data = _yaml_load(_read_config_text(load_path), strict=True)
 
         if data is None:
             return {}

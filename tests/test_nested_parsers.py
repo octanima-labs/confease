@@ -8,6 +8,9 @@ import pytest
 
 from confease import PARSER_CLASSES, Csv, Ini, Json, Toml, Xml, Yaml
 
+# YAML files and YAML-encoded INI, CSV, and XML values parse with both loaders.
+pytestmark = pytest.mark.usefixtures("yaml_loader")
+
 EXAMPLE = {"key": {"one": 1, "subkey": {"two": 2, "subsubkey": {
     "three": 3, "subsubsubkey": "hello"}}}}
 FORMATS = list(PARSER_CLASSES.items())

@@ -23,7 +23,7 @@ from confease.editing import (
 from confease.locations import DEFAULT_FILENAME, app_locations, recovery_dir
 from confease.mappings import normalize_flat, validate_merge
 from confease.model import Confease
-from confease.parsers import PARSER_CLASSES, Parser, Yaml
+from confease.parsers import PARSER_CLASSES, Parser, Yaml, _yaml_load
 
 
 def argument_parser() -> argparse.ArgumentParser:
@@ -115,7 +115,7 @@ def assignments(items: Sequence[str]) -> dict[str, Any]:
         key, separator, text = item.partition("=")
         if not separator or not key:
             raise ValueError(f"Expected a nonempty KEY=VALUE assignment, received {item!r}")
-        value = yaml.safe_load(text)
+        value = _yaml_load(text, strict=False)
         incoming = Confease._flatten_mapping({key: value})
         validate_merge(leaves, incoming)
         leaves.update(incoming)

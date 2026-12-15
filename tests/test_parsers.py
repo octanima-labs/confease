@@ -7,6 +7,9 @@ import yaml
 
 from confease import PARSER_CLASSES, Csv, Ini, Json, Parser, Toml, Xml, Yaml
 
+# YAML files and YAML-encoded INI, CSV, and XML values parse with both loaders.
+pytestmark = pytest.mark.usefixtures("yaml_loader")
+
 
 def test_yaml_parser_loads_and_saves_plain_mapping(tmp_path):
     path = tmp_path / "conf.yaml"
